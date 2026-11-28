@@ -26,12 +26,17 @@ static inline int ko_compose_codepoint(int initial, int medial, int final_) {
     return KO_SYLLABLE_BASE + (initial * 21 + medial) * 28 + final_;
 }
 
+/* The Hangul tables of the face in use: KO_SYLLABLE_COUNT, then KO_JAMO_COUNT, glyphs of font_cell rows each (the built-in Galmuri11
+ * ones to begin with; see font.h). */
+static const u16 *font_cur_ko      = &font8x8_ko[0][0];
+static const u16 *font_cur_ko_jamo = &font8x8_ko_jamo[0][0];
+
 static inline const u16 *ko_glyph_for_codepoint(int cp) {
     if (cp >= KO_SYLLABLE_BASE && cp < KO_SYLLABLE_BASE + KO_SYLLABLE_COUNT) {
-        return font8x8_ko[cp - KO_SYLLABLE_BASE];
+        return font_cur_ko + (cp - KO_SYLLABLE_BASE) * font_cell;
     }
     if (cp >= KO_JAMO_BASE && cp < KO_JAMO_BASE + KO_JAMO_COUNT) {
-        return font8x8_ko_jamo[cp - KO_JAMO_BASE];
+        return font_cur_ko_jamo + (cp - KO_JAMO_BASE) * font_cell;
     }
     return 0;
 }
@@ -115,7 +120,7 @@ static inline void ko_draw_mixed_string(int x, int y, const char *s, u32 color) 
     while (s[len]) len++; /* freestanding kernel, no strlen() lying around */
     u32 i = 0;
     while (i < len) {
-        if (s[i] == '\n') { cx = x; y += FONT_CELL + 1; i++; continue; }
+        if (s[i] == '\n') { cx = x; y += FONT_LINE_H; i++; continue; }
         int clen = ko_utf8_char_len((unsigned char)s[i]);
         if (clen == 3 && i + 3 <= len) {
             ko_font_draw_codepoint(cx, y, ko_utf8_decode3(&s[i]), color);

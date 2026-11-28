@@ -16,7 +16,11 @@ ENTRY(_start)
  * someone diffs the binary size before and after. */
 SECTIONS
 {
-    . = 0x10000;
+    /* 1.1-alpha-14: the kernel no longer runs from low memory (where code + .bss had to squeeze under 0x9EC00, ~560 KB in all). boot/stage2.asm
+     * unpacks the LZ4-packed kernel from the disk to this address; kernel/memmap.h calls it MW_KERNEL_BASE (keep the two in step) and gives it
+     * 1 MB (up to MW_KERNEL_END, where the memory manager's heap begins). */
+    . = 0x900000;
+    _kernel_start = .;
 
     .text : {
         *(.text*)

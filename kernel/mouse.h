@@ -63,10 +63,12 @@ static inline int mouse_scale(int d, int *rem) {
     *rem = a - out * m;
     return out;
 }
+static int mouse_left_handed = 0;         /* Settings > Mouse > Buttons: 1 = the physical buttons are swapped (the right one is the primary, "left", button everywhere, programs included) */
 static int mouse_left = 0, mouse_right = 0;
 static int mouse_left_prev = 0;           /* left-button state last time we looked */
 static int mouse_click_event = 0;         /* 1 if the left button went down THIS poll -- a real click, not just "still held" */
 static int mouse_release_event = 0;       /* 1 if the left button went UP this poll -- the other half of a press-and-release */
+static int mouse_right_prev = 0, mouse_rclick_event = 0;   /* the right button: 1 in mouse_rclick_event if it went down THIS poll (opens context menus) */
 static u8  mouse_packet[3];
 static int mouse_packet_idx = 0;
 
@@ -134,6 +136,7 @@ static inline int mouse_poll(void) {
     int acc_dx = 0, acc_dy = 0;
     int click_event = 0;
     int release_event = 0;
+    int rclick_event = 0;
 
     while (1) {
         u8 status = inb(PS2_STATUS);
@@ -174,13 +177,16 @@ static inline int mouse_poll(void) {
          * packet as a garbage/overflowed movement, and dropping the click
          * just because the movement was junk would be a genuinely dumb
          * bug to ship. */
-        int this_left = flags & 0x01;
+        int raw_l = flags & 0x01, raw_r = (flags >> 1) & 0x01;
+        int this_left = mouse_left_handed ? raw_r : raw_l;           /* left-handed: the physical right button is the primary one */
         if (this_left && !mouse_left_prev) click_event = 1;
         if (!this_left && mouse_left_prev) release_event = 1;
         mouse_left_prev = this_left;
 
         mouse_left  = this_left;
-        mouse_right = flags & 0x02;
+        mouse_right = mouse_left_handed ? raw_l : raw_r;
+        if (mouse_right && !mouse_right_prev) rclick_event = 1;
+        mouse_right_prev = mouse_right;
         got_any = 1;
 
         /* If the overflow bits are set, the dx/dy bytes are basically
@@ -222,17 +228,21 @@ static inline int mouse_poll(void) {
         mouse_usb_pending = 0;
         acc_dx += mouse_usb_dx; acc_dy += mouse_usb_dy;
         mouse_usb_dx = 0; mouse_usb_dy = 0;
-        if (mouse_usb_left && !mouse_usb_left_prev) click_event = 1;
-        if (!mouse_usb_left && mouse_usb_left_prev) release_event = 1;
-        mouse_usb_left_prev = mouse_usb_left;
-        mouse_left = mouse_usb_left;
-        mouse_right = mouse_usb_right;
+        int ul = mouse_left_handed ? mouse_usb_right : mouse_usb_left, ur = mouse_left_handed ? mouse_usb_left : mouse_usb_right;
+        if (ul && !mouse_usb_left_prev) click_event = 1;
+        if (!ul && mouse_usb_left_prev) release_event = 1;
+        mouse_usb_left_prev = ul;                                      /* (the logical left button's previous state) */
+        mouse_left = ul;
+        mouse_right = ur;
+        if (mouse_right && !mouse_right_prev) rclick_event = 1;
+        mouse_right_prev = mouse_right;
         got_any = 1;
     }
     mouse_dx = mouse_scale(acc_dx, &mouse_rem_x);
     mouse_dy = mouse_scale(acc_dy, &mouse_rem_y);
     mouse_click_event = click_event;
     mouse_release_event = release_event;
+    mouse_rclick_event = rclick_event;
     return got_any;
 }
 

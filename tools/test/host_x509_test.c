@@ -55,22 +55,17 @@ int main(int argc, char **argv) {
     if (load(d, "ca_nameconstraints_crit")) CHECK(cert.is_ca && cert.has_unknown_critical && !x509_ca_extensions_ok(&cert), "critical nameConstraints (not enforced here) => refused rather than silently ignored");
     if (load(d, "ca_nameconstraints_noncrit")) CHECK(cert.is_ca && !cert.has_unknown_critical && x509_ca_extensions_ok(&cert), "NON-critical nameConstraints may be ignored");
 
-    /* ---- every embedded trust anchor must still parse and be usable ---- */
-    { int n = 0, bad = 0;
-      static x509_cert_t root;
-      for (int r = 0; r < TRUSTED_ROOT_COUNT; r++) {
+    /* ---- the compact trust table is well formed (the anchoring logic itself is exercised by host_tls13_test.c) ---- */
+    { u32 i = 0; int n = 0, bad = 0;
+      while (i < trusted_roots_blob_len) {
+          u32 nl = ((u32)trusted_roots_blob[i] << 8) | trusted_roots_blob[i + 1]; i += 2;
+          if (nl < 8 || trusted_roots_blob[i] != 0x30) bad++;
+          i += nl; u8 kind = trusted_roots_blob[i++];
+          if (kind == 1) i += 2 + (((u32)trusted_roots_blob[i] << 8) | trusted_roots_blob[i + 1]) + 4;
+          else if (kind == 2) i += 65; else if (kind == 3) i += 97; else { bad++; break; }
           n++;
-          if (!x509_parse(trusted_roots[r], trusted_root_lens[r], &root) || !root.is_ca) bad++;
       }
-      CHECK(bad == 0, "all %d embedded roots still parse as CAs (%d did not)", n, bad);
-      /* a server may send its root inside the chain; it is then checked like any issuer, so none of the
-       * embedded roots may trip the new rules (unknown critical extension / keyUsage without keyCertSign) */
-      int refused = 0;
-      for (int r = 0; r < TRUSTED_ROOT_COUNT; r++) {
-          x509_parse(trusted_roots[r], trusted_root_lens[r], &root);
-          if (!x509_ca_extensions_ok(&root)) { refused++; printf("  root #%d refused as issuer: unknown_critical=%d ku=%d/0x%x\n", r, root.has_unknown_critical, root.has_key_usage, root.key_usage); }
-      }
-      CHECK(refused == 0, "%d of %d embedded roots would be refused as issuers by the new extension rules", refused, n); }
+      CHECK(bad == 0 && i == trusted_roots_blob_len && n == TRUSTED_ROOT_COUNT, "compact trust table walks cleanly: %d anchors, %d malformed, ends at %u of %u", n, bad, i, trusted_roots_blob_len); }
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

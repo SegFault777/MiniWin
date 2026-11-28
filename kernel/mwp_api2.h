@@ -2,6 +2,10 @@
 #ifndef MW_MWP_API2_H
 #define MW_MWP_API2_H
 
+/* Is the program that is running right now one in a WINDOW (so that present / key_poll / sleep hand the CPU back to the desktop)? A program started by
+ * `run -f` (pw_run_fullscreen) is also a pw_cur, but owns the whole screen and the keyboard and mouse, and never yields. */
+#define PW_WINDOWED() (pw_cur && !pw_cur->fullscreen)
+
 /* mwp_api2.h -- the kernel's side of the syscall table's version-2 functions (layout: sdk/include/mwp_abi.h; the program's
  * view of them: sdk/include/miniwin.h and sdk/README.md).
  *
@@ -13,7 +17,7 @@
  * Memory: mem_alloc hands out kernel-heap blocks and remembers them (64 per program run). When the program returns, mwp_run()
  * calls mwp_api2_release() and every block still held is freed -- a leaking program cannot slowly eat the heap of the OS.
  * Needs (included before this): mm.h, vfs.h, rtc.h, delay.h, sysinfo.h, serial.h, ui/icon16.h, ui/widgets.h, mouse.h, font_ko.h,
- * apps/minifiles.h (fx_resync_desktop: a file written into /docs or /progs must show up on the desktop). */
+ * apps/minifiles.h (fx_resync_desktop: a file written into /home/docs or /progs must show up on the desktop). */
 
 #define MWP_ALLOC_CAP (4u * 1024u * 1024u)            /* one run may hold at most 4 MB */
 
@@ -64,7 +68,7 @@ static int mwp_under(const char *path, const char *dir) {            /* path is 
     return a[n] == 0 || a[n] == '/';
 }
 static void mwp_resync_if_slot_dir(const char *path) {
-    if (mwp_under(path, "/docs") || mwp_under(path, "/progs")) fx_resync_desktop();
+    if (mwp_under(path, "/home/docs") || mwp_under(path, "/progs")) fx_resync_desktop();
 }
 static int mwp_sys_file_size(const char *path) {
     vfs_node_t n;
@@ -142,7 +146,7 @@ static u32 mwp_sys_ticks_ms(void) {
 }
 static void mwp_sys_sleep_ms(u32 ms) {
     if (ms > 60000u) ms = 60000u;
-    if (pw_cur) {                                       /* in a window: let the desktop run until the time is up */
+    if (PW_WINDOWED()) {                                /* in a window: let the desktop run until the time is up */
         u32 until = mwp_sys_ticks_ms() + ms;
         do pw_yield(); while ((int)(until - mwp_sys_ticks_ms()) > 0 && mwp_cycles_per_ms);
         return;
@@ -158,6 +162,7 @@ static void mwp_sys_time_now(mw_time_t *t) {
  * and refuses to read, so a program that only watched the keys would go deaf after the first mouse click. The kernel's own main
  * loop polls both for that reason; a program has no such loop, so BOTH of its input calls (key_poll and mouse_poll) drain the
  * mouse first and keep the pointer's position and buttons for whenever mouse_poll is asked. */
+static int mwp_sys_menu_popup(int x, int y, const char *items);     /* ui/ctxmenu_actions.h: it needs the pop-up menu engine, which comes later */
 static int mwp_mx = 0, mwp_my = 0, mwp_mb = 0, mwp_mchanged = 0;
 static void mwp_mouse_pump(void) {
     mouse_poll();
@@ -172,7 +177,7 @@ static void mwp_mouse_pump(void) {
     mwp_mb = b;
 }
 static int mwp_sys_mouse_poll(int *x, int *y, int *buttons) {
-    if (pw_cur) {                                       /* in a window: the kernel's pointer, already in client coordinates */
+    if (PW_WINDOWED()) {                                /* in a window: the kernel's pointer, already in client coordinates */
         if (x) *x = pw.mx;
         if (y) *y = pw.my;
         if (buttons) *buttons = pw.mb;
@@ -187,7 +192,7 @@ static int mwp_sys_mouse_poll(int *x, int *y, int *buttons) {
     return c;
 }
 static int mwp_sys_key_poll(void) {
-    if (pw_cur) {                                       /* in a window: keys the desktop routed here (only while it has focus) */
+    if (PW_WINDOWED()) {                                /* in a window: keys the desktop routed here (only while it has focus) */
         int k = pw_pop_key();
         if (k) { pw.spin = 0; return k; }
         if (++pw.spin >= 4) { pw_yield(); k = pw_pop_key(); }   /* a polling loop gives the desktop its turn */
@@ -195,9 +200,9 @@ static int mwp_sys_key_poll(void) {
     }
     mwp_mouse_pump(); return keyboard_poll_key();
 }
-static void mwp_sys_present(void) { if (pw_cur) pw_yield(); else vga_present(); }
+static void mwp_sys_present(void) { if (PW_WINDOWED()) pw_yield(); else vga_present(); }
 static void mwp_sys_set_title(const char *s) {
-    if (!pw_cur || !s) return;
+    if (!PW_WINDOWED() || !s) return;
     int n = 0; while (s[n] && n < (int)sizeof(pw.name) - 1) { pw.name[n] = s[n]; n++; }
     pw.name[n] = 0;
 }
@@ -220,7 +225,7 @@ static u32 mwp_sys_rand32(void) { mwp_rng ^= sysinfo_tsc32(); mwp_rng = mwp_rng 
 static int mwp_sys_clip_get(void *buf, u32 max) { if (!buf && max) return 0; return (int)clip_get(buf, max); }
 static int mwp_sys_clip_set(const void *data, u32 len) { return clip_set(data, len); }
 static void mwp_sys_set_size(int cw, int ch) {
-    if (!pw_cur) return;                                             /* a full-screen program already has the whole screen */
+    if (!PW_WINDOWED()) return;                                      /* a full-screen program already has the whole screen */
     if (cw < 60) cw = 60;
     if (ch < 40) ch = 40;
     if (cw > VGA_WIDTH - 2) cw = VGA_WIDTH - 2;
@@ -234,7 +239,7 @@ static void mwp_sys_set_size(int cw, int ch) {
     pw_win.restore_w = pw_win.w; pw_win.restore_h = pw_win.h; pw_win.restore_x = pw_win.x; pw_win.restore_y = pw_win.y;
 }
 static void mwp_sys_set_icon(const u32 *argb16) {
-    if (!pw_cur || !argb16) return;
+    if (!PW_WINDOWED() || !argb16) return;
     for (int i = 0; i < 256; i++) pw.icon16[i] = argb16[i];
     pw.has_icon = 1;
 }
@@ -261,13 +266,16 @@ static void mwp_sys_beep(u32 hz, u32 ms) {
 typedef char mw_assert_mwi_icons[(MWI_DOC == IC_DOC && MWI_FOLDER == IC_FOLDER && MWI_FOLDER_OPEN == IC_FOLDER_OPEN && MWI_PC == IC_PC && MWI_HTML == IC_HTML &&
                                   MWI_FILES == IC_FILES && MWI_WARNING == IC_WARNING && MWI_UP == IC_UP && MWI_TERMINAL == IC_TERM && MWI_PROGRAM == IC_PROG) ? 1 : -1];
 
+static void r3_init(void);                                           /* kernel/ring3.h: the int 0x80 gate of ring-3 programs */
 /* Fills in everything added in ABI version 2 (mwp_init() has already done version 1's). */
 static void mwp_api2_init(void) {
+    r3_init();
     mwp_syscalls_t *t = (mwp_syscalls_t *)MWP_SYSCALL_TABLE_ADDR;
     t->abi_version = MWP_ABI_VERSION; t->table_bytes = (u32)sizeof(mwp_syscalls_t);
     t->mem_alloc = mwp_sys_alloc; t->mem_free = mwp_sys_free; t->mem_free_kb = mwp_sys_mem_free_kb;
     t->file_size = mwp_sys_file_size; t->file_read = mwp_sys_file_read; t->file_write = mwp_sys_file_write;
     t->file_delete = mwp_sys_file_delete; t->dir_make = mwp_sys_dir_make; t->dir_list = mwp_sys_dir_list; t->err_text = mwp_sys_err_text;
+    t->menu_popup = mwp_sys_menu_popup; t->set_cursor = mwp_sys_set_cursor;      /* version 4 */
     t->ticks_ms = mwp_sys_ticks_ms; t->sleep_ms = mwp_sys_sleep_ms; t->time_now = mwp_sys_time_now;
     t->mouse_poll = mwp_sys_mouse_poll; t->key_poll = mwp_sys_key_poll; t->present = mwp_sys_present; t->set_title = mwp_sys_set_title; t->run_flags = 0;     /* key_poll replaces version 1's raw keyboard_poll_key, same meaning */
     t->draw_icon16 = mwp_sys_icon16; t->draw_icon12 = mwp_sys_icon12; t->text_width = mwp_sys_text_width;

@@ -10,7 +10,8 @@ typedef unsigned char  u8;
 typedef unsigned short u16;
 typedef unsigned int   u32;
 #include "../../kernel/mwp_trailer.h"
-#define MWP_ABI_VERSION 3
+#define MWP_ABI_VERSION 4
+#define MW_LIBC_NO_SYS                      /* no syscall table on the host: leave out mw_heap_new and the default heap */
 #include "../../sdk/include/mw_libc.h"
 
 static int checks, failed;
@@ -47,6 +48,12 @@ static void test_trailer(const char *dir) {
     CHECK(parse_exact(to, len, &t) == 1 && t.flags == 4 && t.icon16_off == 0 && t.icon32_off == 0);
     snprintf(path, sizeof path, "%s/plain.mwp", dir); u8 *plain = slurp(path, &len);
     CHECK(parse_exact(plain, len, &t) == 0);                                            /* a program from before alpha-11: no trailer, no meta */
+    /* 1.1-alpha-14: the ring-3 flag (8) is a valid trailer flag on its own; a flag nobody defined (16, 32 ...) still invalidates the trailer */
+    { u8 b[132]; memset(b, 0xAB, sizeof b); u8 *tr = b + 100; memset(tr, 0, 32); memcpy(tr, "MWPX", 4); tr[4] = 1; tr[6] = 8; tr[8] = 100; tr[24] = 4;
+      CHECK(parse_exact(b, sizeof b, &t) == 1 && t.flags == 8 && t.payload_len == 100 && t.min_abi == 4 && !t.icon16_off && !t.title_off);
+      tr[6] = 8 | 4; CHECK(parse_exact(b, sizeof b, &t) == 0);                          /* title flag with no title offset */
+      tr[6] = 16; CHECK(parse_exact(b, sizeof b, &t) == 0);
+      tr[6] = 8; tr[7] = 1; CHECK(parse_exact(b, sizeof b, &t) == 0); }
     /* truncations: a file cut anywhere must never parse into something that reads outside it */
     u32 flen; snprintf(path, sizeof path, "%s/full.mwp", dir); u8 *f2 = slurp(path, &flen);
     for (u32 cut = 0; cut < flen; cut += 7) { mwp_trailer_t tt; parse_exact(f2, cut, &tt); }

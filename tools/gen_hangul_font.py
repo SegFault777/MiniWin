@@ -161,7 +161,7 @@ def lz4_decompress(blob, size):
 
 
 def checksum(data):
-    """32-bit FNV-1a over the inflated bytes; ko_font_init() recomputes it. (An earlier rotate-xor sum was linear over
+    """32-bit FNV-1a over the inflated bytes; fontpack_boot() (kernel/fontpack.h) recomputes it. (An earlier rotate-xor sum was linear over
     GF(2), so a damaged match offset that shifts a repetitive bitmap by a multiple of 32 bytes could cancel out and
     still pass -- the host test found exactly that. The multiply makes such cancellation implausible.)"""
     h = 0x811C9DC5
@@ -181,7 +181,7 @@ def build():
     return raw, packed, jamo, clip[0]
 
 
-def render_header(raw, packed, jamo):
+def render_header(raw, packed, jamo):   # (`packed` is only used to prove the compressor round trip; it is no longer embedded)
     f = []
     w = f.append
     w("/* SPDX-License-Identifier: GPL-3.0-only */\n")
@@ -203,29 +203,16 @@ def render_header(raw, packed, jamo):
     w(" * -- renaming them would just be churn across font_ko.h's call\n")
     w(" * sites for zero behavioral change.)\n")
     w(" *\n")
-    w(f" * The 11172-syllable table is {len(raw)} bytes raw; it ships here LZ4-compressed ({len(packed)} bytes)\n")
-    w(" * and ko_font_init() (below) inflates it to MW_KFONT_ADDR (memmap.h) before anything draws, so\n")
-    w(" * font8x8_ko below is a pointer into high memory, not a table in the image. The 51 jamo stay as they are. */\n\n")
+    w(f" * The 11172-syllable table is {len(raw)} bytes raw. Since 1.1-alpha-14 it is NOT in the kernel image any more (it was 62,755\n")
+    w(" * bytes of it, and the kernel had run out of room): it lives in the FONT PACK in the system area of the disk image\n")
+    w(" * (tools/gen_font_pack.py, kernel/fontpack.h) and fontpack_boot() inflates it to MW_KFONT_ADDR (memmap.h) right after the\n")
+    w(" * heap exists and before the first frame, so font8x8_ko below is a pointer into high memory, not a table in the image.\n")
+    w(" * KO_FONT_CHECKSUM is what the pack's Galmuri11 table must hash to. The 51 jamo stay as they are. */\n\n")
     w("#define KO_SYLLABLE_COUNT 11172\n#define KO_SYLLABLE_BASE  0xAC00\n")
     w("#define KO_JAMO_COUNT 51\n#define KO_JAMO_BASE  0x3131\n\n")
     w(f"#define KO_FONT_RAW_BYTES    {len(raw)}u\n")
-    w(f"#define KO_FONT_PACKED_BYTES {len(packed)}u\n")
-    w(f"#define KO_FONT_CHECKSUM     0x{checksum(raw):08X}u   /* FNV-1a over the inflated bytes */\n\n")
+    w(f"#define KO_FONT_CHECKSUM     0x{checksum(raw):08X}u   /* FNV-1a over the 11172 x 11 x u16 syllable bytes */\n\n")
     w("#define font8x8_ko ((const u16 (*)[11])MW_KFONT_ADDR)\n\n")
-    w("static const u8 font_ko_packed[KO_FONT_PACKED_BYTES] = {\n")
-    for i in range(0, len(packed), 24):
-        w(",".join(str(b) for b in packed[i:i + 24]) + ",\n")
-    w("};\n\n")
-    w("/* Inflates the syllable table to MW_KFONT_ADDR and verifies it. Returns 1 if every byte is where it belongs, 0 if\n")
-    w(" * the table failed to decode or its checksum is wrong (a build bug; the caller reports it). Must run before\n")
-    w(" * anything draws a Hangul glyph -- kernel_boot() does it right after the serial port is up. */\n")
-    w("static int ko_font_init(void) {\n")
-    w("    u8 *dst = (u8 *)(MW_KFONT_ADDR);\n")
-    w("    if (lz4_block_decode(font_ko_packed, KO_FONT_PACKED_BYTES, dst, KO_FONT_RAW_BYTES) != KO_FONT_RAW_BYTES) return 0;\n")
-    w("    u32 h = 0x811C9DC5u;\n")
-    w("    for (u32 i = 0; i < KO_FONT_RAW_BYTES; i++) h = (h ^ dst[i]) * 0x01000193u;\n")
-    w("    return h == KO_FONT_CHECKSUM;\n")
-    w("}\n\n")
     w(f"static const u16 font8x8_ko_jamo[{JAMO_COUNT}][{CELL}] = {{\n")
     for i in range(JAMO_COUNT):
         w("{" + ",".join(f"0x{r:04X}" for r in jamo[i * CELL:(i + 1) * CELL]) + "},")

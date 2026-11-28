@@ -32,6 +32,9 @@ static int hid_key_code(u8 usage) {
         return 0;
     }
     switch (usage) {
+        case 0x4A: return KEY_HOME;
+        case 0x4C: return KEY_DEL;
+        case 0x4D: return KEY_END;
         case 0x4F: return KEY_RIGHT;
         case 0x50: return KEY_LEFT;
         case 0x51: return KEY_DOWN;

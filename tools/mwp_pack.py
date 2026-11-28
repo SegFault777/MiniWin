@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
 """mwp_pack.py -- append the optional metadata trailer to a .mwp: the program's own icon (16x16 and 32x32), a title, and the
-oldest ABI version it needs.   (1.1-alpha-11; layout documented in sdk/README.md and docs/dev/MWP-PROGRAMS.md)
+oldest ABI version it needs.   (1.1-alpha-11; layout documented in sdk/README.md and docs/en/dev/MWP-PROGRAMS.md)
 
     tools/mwp_pack.py in.mwp out.mwp [--icon icon.png] [--title "MiniCalc"] [--abi 3]
 
@@ -10,7 +10,7 @@ as it always did and the extra bytes are simply never executed) and a new one fi
 
     [ program bytes ... ][ title\\0 ][ icon16: 16*16 RGBA ][ icon32: 32*32 RGBA ][ trailer: 32 bytes ]
 
-    trailer (little-endian)   0  "MWPX"        4  u16 version (1)     6  u16 flags: 1 icon16, 2 icon32, 4 title
+    trailer (little-endian)   0  "MWPX"        4  u16 version (1)     6  u16 flags: 1 icon16, 2 icon32, 4 title, 8 ring3
                               8  u32 payload_len = bytes of program proper (what the loader copies; the entry is at offset 0)
                              12  u32 icon16_off  16  u32 icon32_off  20  u32 title_off   (offsets from the file start, 0 = none)
                              24  u32 min_abi (the kernel refuses to start the program if its table is older)   28  u32 reserved
@@ -75,10 +75,11 @@ def scale(w, h, px, n):
             out += bytes((sr // sa, sg // sa, sb // sa, a)) if sa else bytes((0, 0, 0, 0))
     return bytes(out)
 
-def pack(data, icon=None, title=None, abi=1):
+def pack(data, icon=None, title=None, abi=1, ring3=False):
     if data[-32:-28] == b"MWPX":                       # already packed: start again from the program proper
         data = data[:struct.unpack("<I", data[-24:-20])[0]]
     payload = len(data); body = bytearray(data); flags = 0; i16 = i32 = tit = 0
+    if ring3: flags |= 8; abi = max(abi, 4)               # MWP_FLAG_RING3 (sdk/include/mwp_abi.h): runs in ring 3 with the int 0x80 ABI, which only ABI 4 kernels have
     if title:
         tb = title.encode("utf-8")[:23] + b"\0"; tit = len(body); body += tb; flags |= 4
     if icon:
@@ -92,7 +93,8 @@ def pack(data, icon=None, title=None, abi=1):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="append the metadata trailer to a .mwp")
     ap.add_argument("inp"); ap.add_argument("out"); ap.add_argument("--icon"); ap.add_argument("--title"); ap.add_argument("--abi", type=int, default=1)
+    ap.add_argument("--ring3", action="store_true", help="mark the program as a ring-3 (ABI 3, int 0x80) program")
     a = ap.parse_args()
-    out = pack(open(a.inp, "rb").read(), a.icon, a.title, a.abi)
+    out = pack(open(a.inp, "rb").read(), a.icon, a.title, a.abi, a.ring3)
     open(a.out, "wb").write(out)
     print(f"  mwp_pack: {len(out)} bytes ({len(out) - len(open(a.inp, 'rb').read())} of metadata)")

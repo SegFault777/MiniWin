@@ -105,42 +105,71 @@ typedef struct {
     css_len_t margin[4], padding[4];
     css_len_t width, height, minw, maxw, minh, maxh, flex_basis;
     u32 gtc_off; u16 gtc_len;            /* grid-template-columns text (pool offset) */
-    u16 pad16;
+    u16 vscope;                          /* the custom-property scope of this element (css_sc_*): inherited, see css_compute */
+    u32 bg2, sh_color, backdrop;         /* gradient end colour; box-shadow colour; the colour behind this box (for opacity) */
+    css_len_t off[4];                    /* top, right, bottom, left (position offsets; auto = not given) */
+    short sh_dx, sh_dy;                  /* box-shadow offset */
+    u8 sh_blur, radius, grad, alpha;     /* blur px; border-radius px (255 = as round as possible); 0 none / 1 vertical / 2 horizontal gradient; opacity 0..255 */
+    u32 content_off, reset_off, incr_off;/* `content`, `counter-reset`, `counter-increment`: the value text (pool offset) -- turned into text by the generated-content pass */
+    u16 content_len, reset_len, incr_len, aspect;   /* aspect-ratio x256 (0 = auto) */
+    short zindex; u8 has_z, has_content;
+    css_len_t tx, ty;                    /* transform: translate() */
+    u8 has_tr, text_overflow, pad24[2];  /* text_overflow: 1 = ellipsis */
 } css_style_t;
 
 /* ---------- rules, compounds, declarations ---------- */
-#define PS_FIRST     0x0001
-#define PS_LAST      0x0002
-#define PS_ONLY      0x0004
-#define PS_ROOT      0x0008
-#define PS_EMPTY     0x0010
-#define PS_LINK      0x0020
-#define PS_CHECKED   0x0040
-#define PS_DISABLED  0x0080
-#define PS_NTH       0x0100
-#define PS_NOT       0x0200
+#define PS_FIRST     0x00000001u
+#define PS_LAST      0x00000002u
+#define PS_ONLY      0x00000004u
+#define PS_ROOT      0x00000008u
+#define PS_EMPTY     0x00000010u
+#define PS_LINK      0x00000020u
+#define PS_CHECKED   0x00000040u
+#define PS_DISABLED  0x00000080u
+#define PS_NTH       0x00000100u
+#define PS_TFIRST    0x00000400u      /* :first-of-type  -- counted among siblings with the SAME tag, not all siblings */
+#define PS_TLAST     0x00000800u
+#define PS_TONLY     0x00001000u
+#define PS_NTHT      0x00002000u      /* the an+b above counts same-tag siblings (nth-of-type) */
+#define PS_NTHL      0x00004000u      /* ... and counts from the END (nth-last-child / nth-last-of-type) */
+#define PS_GROUP     0x00008000u      /* the compound carries :is() / :where() / :not() / :has() groups (see grp) */
+#define PS_ENABLED   0x00010000u
+#define PS_PHSHOWN   0x00020000u      /* :placeholder-shown */
+#define PS_READONLY  0x00040000u
 
 enum { AOP_NONE = 0, AOP_EXISTS, AOP_EQ, AOP_WORD, AOP_DASH, AOP_PREFIX, AOP_SUFFIX, AOP_SUBSTR };
+enum { GK_NONE = 0, GK_IS, GK_NOT, GK_HAS };         /* kinds of selector-list pseudo-classes */
+enum { PE_NONE = 0, PE_BEFORE, PE_AFTER };            /* generated-content pseudo-elements */
 
+/* One compound selector (tag#id.class[attr]:pseudo). 40 bytes -- the slot size memmap.h reserves.
+ *
+ * The array holds two kinds of things. Complex selectors (a b > c) live at the BOTTOM, one compound per slot, in order, so
+ * "the compound to my left" is just index-1. The arguments of :is()/:where()/:not()/:has() live at the TOP (allocated
+ * downwards, see css_comp_top): a compound with PS_GROUP set keeps in `grp` the index of its first GROUP DESCRIPTOR; a
+ * descriptor is a slot of its own (alt_kind = GK_*, alt_n members starting at `grp`, `attr_voff` = the next descriptor of
+ * the same compound or 0xFFFFFFFF). Chaining descriptors is what lets `a:not(.x):not(.y)` work without a slot per pseudo. */
 typedef struct {
     u32 id_hash;
     u32 cls[2];
-    u32 neg_val;
+    u32 grp;
     u32 attr_voff;
+    u32 pseudo;
     u16 tag;
-    u16 pseudo;
     u16 attr_vlen;
-    u8 ncls, comb;                       /* comb: the combinator joining this compound to the one on its left */
+    u8 ncls, comb;                       /* comb: the combinator joining this compound to the one on its left (for :has members: its relation to the subject) */
     u8 attr_id, attr_op;
-    u8 neg_kind;                         /* 1 tag, 2 class, 3 id */
+    u8 alt_kind, alt_n;
     signed char nth_a, nth_b;
-    u8 attr_icase, pad;
+    u8 attr_icase, pe;                   /* pe: PE_BEFORE / PE_AFTER when the selector ends in ::before / ::after */
+    u8 never, pad;                       /* never: :hover, :focus... -- a static page has no pointer to hover with */
 } css_comp_t;
 
 typedef struct {
     u32 comp_first, decl_first, spec, order;
     u16 ndecl, next;                     /* next: chain inside its lookup bucket */
     u8 ncomp, key_kind;
+    u8 pe;                               /* the rule styles ::before / ::after of the matched element, not the element itself */
+    u8 pad[3];
     u32 key;
 } css_rule_t;
 
@@ -148,6 +177,11 @@ typedef struct { u16 prop; u8 imp, pad; u32 voff; u32 vlen; } css_decl_t;
 
 #define CSS_BUCKET_N 256
 static u32 css_rule_count, css_comp_count, css_decl_count, css_order;
+static u32 css_comp_top;     /* the group-descriptor / :is()-member region of the compound array grows DOWN from RD_CSS_COMP_MAX */
+static int css_has_pe;       /* some rule styles ::before / ::after: the generated-content pass is worth running */
+static int css_has_counters; /* some rule uses counter-reset / counter-increment */
+#define CSS_INTERN_MAX 48
+static u32 css_intern_hash[CSS_INTERN_MAX], css_intern_off[CSS_INTERN_MAX], css_intern_n;   /* values interned into the pool (see css_intern) */
 static int css_overflowed;   /* some rules / matches were dropped for lack of room: the page may look different from what its author intended */
 static u16 css_by_tag[TG__COUNT];
 static u16 css_by_cls[CSS_BUCKET_N];
@@ -194,16 +228,37 @@ static inline u32 css_num(const u8 *s, u32 n, int *out100) {
     return i;
 }
 
-/* ---------- custom properties (var(--x)) ---------- */
+/* ---------- custom properties (var(--x)) ----------
+ * Two layers. Declarations on :root / html / body / * are collected into the small global table at parse time (they are the
+ * overwhelmingly common case and cost nothing per element). Declarations on any OTHER selector are real per-element, inherited
+ * custom properties: css_compute() appends them to the scope arena below -- a linked list per element whose tail is the element's
+ * `vscope` -- and var() looks the chain up from the element outwards before it falls back to the global table. */
 #define CSS_VAR_MAX 48
 static u32 css_var_hash[CSS_VAR_MAX], css_var_off[CSS_VAR_MAX], css_var_len[CSS_VAR_MAX];
 static u32 css_var_count;
+
+#define CSS_SCOPE_MAX 1024
+static u32 css_sc_hash[CSS_SCOPE_MAX], css_sc_off[CSS_SCOPE_MAX], css_sc_len[CSS_SCOPE_MAX];
+static u16 css_sc_parent[CSS_SCOPE_MAX];
+static u32 css_sc_count = 1;                 /* entry 0 is "no scope" */
+static u16 css_cur_scope;                    /* the scope var() is being expanded in (set by css_compute) */
+#define CSS_SCOPE_UNSET 0xFFFFu
+static u16 css_node_scope[RD_NODE_MAX];      /* per element: the scope computed for it (CSS_SCOPE_UNSET = not yet) -- css_compute runs many times per node */
+
+static inline void css_scope_reset(void) { css_sc_count = 1; css_cur_scope = 0; for (u32 i = 0; i < RD_NODE_MAX; i++) css_node_scope[i] = CSS_SCOPE_UNSET; }
+static inline u16 css_scope_push(u16 parent, u32 h, u32 off, u32 len) {
+    if (css_sc_count >= CSS_SCOPE_MAX) return parent;
+    u32 i = css_sc_count++;
+    css_sc_hash[i] = h; css_sc_off[i] = off; css_sc_len[i] = len; css_sc_parent[i] = parent;
+    return (u16)i;
+}
 
 static inline void css_var_set(u32 h, u32 off, u32 len) {
     for (u32 i = 0; i < css_var_count; i++) if (css_var_hash[i] == h) { css_var_off[i] = off; css_var_len[i] = len; return; }
     if (css_var_count < CSS_VAR_MAX) { css_var_hash[css_var_count] = h; css_var_off[css_var_count] = off; css_var_len[css_var_count] = len; css_var_count++; }
 }
 static inline int css_var_get(u32 h, u32 *off, u32 *len) {
+    for (u32 sc = css_cur_scope; sc; sc = css_sc_parent[sc]) if (css_sc_hash[sc] == h) { *off = css_sc_off[sc]; *len = css_sc_len[sc]; return 1; }
     for (u32 i = 0; i < css_var_count; i++) if (css_var_hash[i] == h) { *off = css_var_off[i]; *len = css_var_len[i]; return 1; }
     return 0;
 }
@@ -260,6 +315,21 @@ static const css_namedcolor_t css_named[] = {
     {"mediumpurple",0x9370DB},{"lightsteelblue",0xB0C4DE},{"palegreen",0x98FB98},{"yellowgreen",0x9ACD32},
     {"darkcyan",0x008B8B},{"lightgoldenrodyellow",0xFAFAD2},{"navajowhite",0xFFDEAD},{"bisque",0xFFE4C4},
     {"mistyrose",0xFFE4E1},{"lemonchiffon",0xFFFACD},{"cornsilk",0xFFF8DC},{"antiquewhite",0xFAEBD7},
+    {"aquamarine",0x7FFFD4},{"blanchedalmond",0xFFEBCD},{"blueviolet",0x8A2BE2},{"burlywood",0xDEB887},
+    {"chartreuse",0x7FFF00},{"darkgoldenrod",0xB8860B},{"darkkhaki",0xBDB76B},{"darkmagenta",0x8B008B},
+    {"darkolivegreen",0x556B2F},{"darkorchid",0x9932CC},{"darksalmon",0xE9967A},{"darkseagreen",0x8FBC8F},
+    {"darkslateblue",0x483D8B},{"darkturquoise",0x00CED1},{"deepskyblue",0x00BFFF},{"floralwhite",0xFFFAF0},
+    {"greenyellow",0xADFF2F},{"indianred",0xCD5C5C},{"lavenderblush",0xFFF0F5},{"lawngreen",0x7CFC00},
+    {"lightcoral",0xF08080},{"lightseagreen",0x20B2AA},{"lightskyblue",0x87CEFA},{"lightslategray",0x778899},
+    {"lightslategrey",0x778899},{"mediumaquamarine",0x66CDAA},{"mediumblue",0x0000CD},{"mediumorchid",0xBA55D3},
+    {"mediumslateblue",0x7B68EE},{"mediumspringgreen",0x00FA9A},{"mediumturquoise",0x48D1CC},{"mediumvioletred",0xC71585},
+    {"moccasin",0xFFE4B5},{"olivedrab",0x6B8E23},{"palegoldenrod",0xEEE8AA},{"paleturquoise",0xAFEEEE},
+    {"palevioletred",0xDB7093},{"papayawhip",0xFFEFD5},{"peachpuff",0xFFDAB9},{"powderblue",0xB0E0E6},
+    {"rosybrown",0xBC8F8F},{"saddlebrown",0x8B4513},{"sandybrown",0xF4A460},{"slateblue",0x6A5ACD},{"springgreen",0x00FF7F},
+    {"thistle",0xD8BFD8},{"canvas",0xFFFFFF},{"canvastext",0x000000},{"linktext",0x0000EE},{"visitedtext",0x551A8B},
+    {"activetext",0xFF0000},{"buttonface",0xEFEFEF},{"buttontext",0x000000},{"buttonborder",0x767676},{"field",0xFFFFFF},
+    {"fieldtext",0x000000},{"graytext",0x808080},{"highlight",0x3390FF},{"highlighttext",0xFFFFFF},{"mark",0xFFFF00},
+    {"marktext",0x000000},{"accentcolor",0x0075FF},{"accentcolortext",0xFFFFFF},
 };
 
 static inline int css_hexv(u8 c) {
@@ -268,10 +338,15 @@ static inline int css_hexv(u8 c) {
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     return -1;
 }
-static inline u32 css_blend_white(u32 rgb, int a255) {          /* alpha over a white page */
+/* The colour a translucent colour is composited over. css_apply() points it at the box's backdrop (the colour behind the box), so
+ * rgb(255 255 255 / 20%) on a dark page is a light grey rather than the white-on-white it used to be. Default: a white page. */
+static u32 css_blend_base = 0xFFFFFFu;
+static inline u32 css_blend_white(u32 rgb, int a255) {          /* alpha over css_blend_base */
     if (a255 >= 255) return rgb;
+    u32 bs = css_blend_base;
+    int br = (int)((bs >> 16) & 255), bg = (int)((bs >> 8) & 255), bb = (int)(bs & 255);
     int r = (int)((rgb >> 16) & 255), g = (int)((rgb >> 8) & 255), b = (int)(rgb & 255);
-    r = (r * a255 + 255 * (255 - a255)) / 255; g = (g * a255 + 255 * (255 - a255)) / 255; b = (b * a255 + 255 * (255 - a255)) / 255;
+    r = (r * a255 + br * (255 - a255)) / 255; g = (g * a255 + bg * (255 - a255)) / 255; b = (b * a255 + bb * (255 - a255)) / 255;
     return (u32)((r << 16) | (g << 8) | b);
 }
 static inline int css_clamp255(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
@@ -283,6 +358,203 @@ static inline int css_hsl_comp(int t, int m1, int m2) {          /* t in 0..360*
     if (t < 180) return m2;
     if (t < 240) return m1 + (m2 - m1) * (240 - t) / 60;
     return m1;
+}
+
+
+/* ---- modern colour notations: oklab() oklch() hwb() color() color-mix() light-dark() ----
+ * Everything is fixed point (Q12 = 4096 is 1.0); there is no floating point in this kernel. Out-of-gamut results are clamped, not
+ * gamut-mapped, and color-mix() mixes in sRGB whatever `in <space>` says -- close enough for the pairs designers actually write. */
+static const u16 css_lin_tab[256] = {   /* sRGB 0..255 -> linear light, Q16 (generated; the inverse is a binary search) */
+    0,20,40,60,80,99,119,139,159,179,199,219,241,264,288,313,
+    340,367,396,427,458,491,526,562,599,637,677,718,761,805,851,898,
+    947,997,1048,1101,1156,1212,1270,1330,1391,1453,1517,1583,1651,1720,1790,1863,
+    1937,2013,2090,2170,2250,2333,2418,2504,2592,2681,2773,2866,2961,3058,3157,3258,
+    3360,3464,3570,3678,3788,3900,4014,4129,4247,4366,4488,4611,4736,4864,4993,5124,
+    5257,5392,5530,5669,5810,5953,6099,6246,6395,6547,6700,6856,7014,7174,7335,7500,
+    7666,7834,8004,8177,8352,8528,8708,8889,9072,9258,9445,9635,9828,10022,10219,10417,
+    10619,10822,11028,11235,11446,11658,11873,12090,12309,12530,12754,12980,13209,13440,13673,13909,
+    14146,14387,14629,14874,15122,15371,15623,15878,16135,16394,16656,16920,17187,17456,17727,18001,
+    18277,18556,18837,19121,19407,19696,19987,20281,20577,20876,21177,21481,21787,22096,22407,22721,
+    23038,23357,23678,24002,24329,24658,24990,25325,25662,26001,26344,26688,27036,27386,27739,28094,
+    28452,28813,29176,29542,29911,30282,30656,31033,31412,31794,32179,32567,32957,33350,33745,34143,
+    34544,34948,35355,35764,36176,36591,37008,37429,37852,38278,38706,39138,39572,40009,40449,40891,
+    41337,41785,42236,42690,43147,43606,44069,44534,45002,45473,45947,46423,46903,47385,47871,48359,
+    48850,49344,49841,50341,50844,51349,51858,52369,52884,53401,53921,54445,54971,55500,56032,56567,
+    57105,57646,58190,58737,59287,59840,60396,60955,61517,62082,62650,63221,63795,64372,64952,65535
+};
+static const u16 css_sin_tab[91] = {    /* sin(0..90 degrees), Q12 */
+    0,71,143,214,286,357,428,499,570,641,711,782,852,921,991,
+    1060,1129,1198,1266,1334,1401,1468,1534,1600,1666,1731,1796,1860,1923,1986,
+    2048,2110,2171,2231,2290,2349,2408,2465,2522,2578,2633,2687,2741,2793,2845,
+    2896,2946,2996,3044,3091,3138,3183,3228,3271,3314,3355,3396,3435,3474,3511,
+    3547,3582,3617,3650,3681,3712,3742,3770,3798,3824,3849,3873,3896,3917,3937,
+    3956,3974,3991,4006,4021,4034,4046,4056,4065,4074,4080,4086,4090,4094,4095,
+    4096
+};
+static inline int css_sin12(int deg) {
+    deg %= 360; if (deg < 0) deg += 360;
+    if (deg <= 90) return css_sin_tab[deg];
+    if (deg <= 180) return css_sin_tab[180 - deg];
+    if (deg <= 270) return -(int)css_sin_tab[deg - 180];
+    return -(int)css_sin_tab[360 - deg];
+}
+static inline int css_cos12(int deg) { return css_sin12(deg + 90); }
+static inline int css_lin_to_srgb(int lin12) {               /* linear light Q12 -> 0..255 */
+    if (lin12 <= 0) return 0;
+    if (lin12 >= 4096) return 255;
+    int t = lin12 << 4, lo = 0, hi = 255;
+    while (hi - lo > 1) { int mid = (lo + hi) >> 1; if (css_lin_tab[mid] <= t) lo = mid; else hi = mid; }
+    return (t - css_lin_tab[lo] <= css_lin_tab[hi] - t) ? lo : hi;
+}
+static inline u32 css_oklab_rgb(int L, int a, int b) {       /* all Q12 */
+    int l_ = L + ((1623 * a + 884 * b) >> 12), m_ = L - ((432 * a + 262 * b) >> 12), s_ = L - ((367 * a + 5290 * b) >> 12);
+    int l = (((l_ * l_) >> 12) * l_) >> 12, m = (((m_ * m_) >> 12) * m_) >> 12, s = (((s_ * s_) >> 12) * s_) >> 12;
+    int r = (16698 * l - 13548 * m + 946 * s) >> 12;
+    int g = (-5195 * l + 10689 * m - 1398 * s) >> 12;
+    int bl = (-17 * l - 2881 * m + 6994 * s) >> 12;
+    return (u32)((css_lin_to_srgb(r) << 16) | (css_lin_to_srgb(g) << 8) | css_lin_to_srgb(bl));
+}
+
+/* One channel of a space-separated colour function: a number (x100), whether it had a %, an angle unit (0 none/deg, 1 turn, 2 rad, 3 grad) */
+static inline int css_chan(const u8 **pp, const u8 *e, int *v, int *pct, int *unit, int *none) {
+    const u8 *p = *pp;
+    while (p < e && (css_is_ws(*p) || *p == ',' )) p++;
+    if (p >= e) { *pp = p; return 0; }
+    *pct = 0; *unit = 0; *none = 0;
+    if (*p == '/') { p++; while (p < e && css_is_ws(*p)) p++; *none = -1; }          /* -1: this channel is the alpha that follows a slash */
+    if (p + 4 <= e && css_kw(p, 4, "none")) { *v = 0; p += 4; *pp = p; if (*none == 0) *none = 1; return 1; }
+    int num; u32 c = css_num(p, (u32)(e - p), &num);
+    if (!c) return -1;
+    p += c; *v = num;
+    if (p < e && *p == '%') { *pct = 1; p++; }
+    else {
+        const u8 *u = p; while (p < e && dom_is_alpha(*p)) p++;
+        u32 ul = (u32)(p - u);
+        if (css_kw(u, ul, "turn")) *unit = 1; else if (css_kw(u, ul, "rad")) *unit = 2; else if (css_kw(u, ul, "grad")) *unit = 3;
+    }
+    *pp = p; return 1;
+}
+static inline int css_hue_deg(int v100, int unit) {          /* an angle with its unit -> whole degrees */
+    if (unit == 1) return v100 * 360 / 100;
+    if (unit == 2) return v100 * 5730 / 10000;
+    if (unit == 3) return v100 * 9 / 1000;
+    return v100 / 100;
+}
+static inline int css_alpha255(int v, int pct) { int a = pct ? v * 255 / 10000 : v * 255 / 100; return css_clamp255(a); }
+
+static inline int css_parse_color(const u8 *s, u32 n, u32 *out);
+
+/* Splits the arguments of a function at its top-level commas; returns how many (at most `max`). */
+static inline int css_split_commas(const u8 *a, u32 n, u32 *st, u32 *ln, int max) {
+    int k = 0, depth = 0; u32 b = 0;
+    for (u32 i = 0; i <= n; i++) {
+        if (i < n) { if (a[i] == '(') depth++; else if (a[i] == ')') { if (depth) depth--; } }
+        if (i == n || (a[i] == ',' && depth == 0)) { if (k < max) { st[k] = b; ln[k] = i - b; k++; } b = i + 1; }
+    }
+    return k;
+}
+
+/* "<colour> [<percentage>]" or "<percentage> <colour>" -> the colour's span and the percentage (-1 if none) */
+static inline void css_mix_arg(const u8 *a, u32 n, u32 *cs, u32 *cn, int *pct) {
+    u32 b = 0, e = n;
+    while (b < e && css_is_ws(a[b])) b++;
+    while (e > b && css_is_ws(a[e - 1])) e--;
+    *pct = -1;
+    u32 k = e; while (k > b && !css_is_ws(a[k - 1])) k--;            /* last word */
+    if (k > b && e > k && a[e - 1] == '%') { int v; if (css_num(a + k, e - k - 1, &v)) { *pct = v / 100; e = k; while (e > b && css_is_ws(a[e - 1])) e--; } }
+    else {
+        u32 f = b; while (f < e && !css_is_ws(a[f]) && a[f] != '(') f++;      /* first word */
+        if (f > b && f < e && a[f - 1] == '%') { int v; if (css_num(a + b, f - b - 1, &v)) { *pct = v / 100; b = f; while (b < e && css_is_ws(a[b])) b++; } }
+    }
+    *cs = b; *cn = e - b;
+}
+
+/* 0 = not a colour function of ours, 1 = parsed, 2 = ours but malformed */
+static inline int css_parse_color_fn(const u8 *s, u32 n, u32 *out) {
+    u32 lp = 0; while (lp < n && s[lp] != '(') lp++;
+    if (lp == 0 || lp >= n || s[n - 1] != ')') return 0;
+    const u8 *a = s + lp + 1; u32 an = n - lp - 2;
+    if (css_kw(s, lp, "light-dark")) {                                           /* we report prefers-color-scheme: light */
+        u32 st[2], ln[2];
+        if (css_split_commas(a, an, st, ln, 2) < 2) return 2;
+        return css_parse_color(a + st[0], ln[0], out) ? 1 : 2;
+    }
+    if (css_kw(s, lp, "color-mix")) {
+        u32 st[3], ln[3];
+        if (css_split_commas(a, an, st, ln, 3) < 3) return 2;
+        u32 c1s, c1n, c2s, c2n; int p1, p2;
+        css_mix_arg(a + st[1], ln[1], &c1s, &c1n, &p1); css_mix_arg(a + st[2], ln[2], &c2s, &c2n, &p2);
+        u32 c1, c2;
+        if (!css_parse_color(a + st[1] + c1s, c1n, &c1) || !css_parse_color(a + st[2] + c2s, c2n, &c2)) return 2;
+        if (p1 < 0 && p2 < 0) p1 = p2 = 50; else if (p1 < 0) p1 = 100 - p2; else if (p2 < 0) p2 = 100 - p1;
+        if (p1 < 0) p1 = 0;
+        if (p2 < 0) p2 = 0;
+        int sum = p1 + p2; if (sum <= 0) return 2;
+        int w1 = p1 * 100 / sum, w2 = 100 - w1;                                  /* normalised weights */
+        if (c1 == CSS_CURRENT || c2 == CSS_CURRENT) { *out = CSS_CURRENT; return 1; }   /* cannot be resolved here */
+        u32 res;
+        if (c1 == CSS_NOCOLOR && c2 == CSS_NOCOLOR) { *out = CSS_NOCOLOR; return 1; }
+        else if (c2 == CSS_NOCOLOR) res = css_blend_white(c1, w1 * 255 / 100);        /* the other colour is transparent: only alpha is mixed */
+        else if (c1 == CSS_NOCOLOR) res = css_blend_white(c2, w2 * 255 / 100);
+        else {
+            int r = (int)((c1 >> 16) & 255) * w1 + (int)((c2 >> 16) & 255) * w2, g = (int)((c1 >> 8) & 255) * w1 + (int)((c2 >> 8) & 255) * w2,
+                b = (int)(c1 & 255) * w1 + (int)(c2 & 255) * w2;
+            res = (u32)((((r + 50) / 100) << 16) | (((g + 50) / 100) << 8) | ((b + 50) / 100));
+        }
+        if (sum < 100) res = css_blend_white(res, sum * 255 / 100);                   /* percentages that do not add up to 100% make it translucent */
+        *out = res; return 1;
+    }
+    int kind = css_kw(s, lp, "oklab") ? 1 : css_kw(s, lp, "oklch") ? 2 : css_kw(s, lp, "hwb") ? 3 : css_kw(s, lp, "color") ? 4 : 0;
+    if (!kind) return 0;
+    const u8 *p = a, *e = a + an;
+    if (kind == 4) {                                                             /* color(srgb 1 0 0 / .5): every RGB-ish space is treated as sRGB */
+        while (p < e && css_is_ws(*p)) p++;
+        const u8 *w = p; while (p < e && !css_is_ws(*p)) p++;
+        u32 wl = (u32)(p - w);
+        if (!(css_kw(w, wl, "srgb") || css_kw(w, wl, "display-p3") || css_kw(w, wl, "rec2020") || css_kw(w, wl, "a98-rgb") || css_kw(w, wl, "prophoto-rgb"))) return 2;
+    }
+    int v[4] = {0, 0, 0, 10000}, pc[4] = {0, 0, 0, 1}, un[4] = {0, 0, 0, 0}, nv = 0, none;
+    int tv, tp, tu;
+    while (nv < 4) {
+        int r = css_chan(&p, e, &tv, &tp, &tu, &none);
+        if (r < 0) return 2;
+        if (!r) break;
+        if (none == -1) nv = 3;                                                  /* after a slash: this is the alpha */
+        v[nv] = tv; pc[nv] = tp; un[nv] = tu; nv++;
+    }
+    if (nv < 3) return 2;
+    int a255 = nv == 4 ? css_alpha255(v[3], pc[3]) : 255;
+    u32 rgb;
+    if (kind == 4) {
+        int c[3];
+        for (int i = 0; i < 3; i++) c[i] = css_clamp255(pc[i] ? v[i] * 255 / 10000 : v[i] * 255 / 100);
+        rgb = (u32)((c[0] << 16) | (c[1] << 8) | c[2]);
+    } else if (kind == 3) {                                                      /* hwb(h w% b%) */
+        int h = css_hue_deg(v[0], un[0]); int w = v[1] / 10, bk = v[2] / 10;       /* 0..1000 */
+        if (w < 0) w = 0;
+        if (bk < 0) bk = 0;
+        if (w + bk >= 1000) { int g = css_clamp255(w * 255 / (w + bk)); rgb = (u32)((g << 16) | (g << 8) | g); }
+        else {
+            int r = css_hsl_comp(h + 120, 0, 1000), g = css_hsl_comp(h, 0, 1000), b = css_hsl_comp(h - 120, 0, 1000);
+            int k = 1000 - w - bk;
+            r = (r * k / 1000 + w) * 255 / 1000; g = (g * k / 1000 + w) * 255 / 1000; b = (b * k / 1000 + w) * 255 / 1000;
+            rgb = (u32)((css_clamp255(r) << 16) | (css_clamp255(g) << 8) | css_clamp255(b));
+        }
+    } else {                                                                     /* oklab(L a b) / oklch(L C h) */
+        int L = pc[0] ? v[0] * 4096 / 10000 : v[0] * 4096 / 100;
+        int x, y;
+        if (kind == 1) {
+            x = pc[1] ? v[1] * 1638 / 10000 : v[1] * 4096 / 100;               /* 100% is 0.4 */
+            y = pc[2] ? v[2] * 1638 / 10000 : v[2] * 4096 / 100;
+        } else {
+            int C = pc[1] ? v[1] * 1638 / 10000 : v[1] * 4096 / 100, h = css_hue_deg(v[2], un[2]);
+            x = (C * css_cos12(h)) >> 12; y = (C * css_sin12(h)) >> 12;
+        }
+        rgb = css_oklab_rgb(L < 0 ? 0 : L, x, y);
+    }
+    if (a255 < 8) { *out = CSS_NOCOLOR; return 1; }
+    *out = css_blend_white(rgb, a255);
+    return 1;
 }
 
 /* returns 1 and fills *out on success */
@@ -303,6 +575,7 @@ static inline int css_parse_color(const u8 *s, u32 n, u32 *out) {
     }
     if (css_kw(s, n, "transparent")) { *out = CSS_NOCOLOR; return 1; }
     if (css_kw(s, n, "currentcolor")) { *out = CSS_CURRENT; return 1; }
+    { int fr = css_parse_color_fn(s, n, out); if (fr) return fr == 1; }
     if (n > 4 && (css_kw(s, 3, "rgb") || css_kw(s, 3, "hsl")) && (s[3] == '(' || (css_lc(s[3]) == 'a' && s[4] == '('))) {
         int hsl = css_lc(s[0]) == 'h';
         u32 i = (s[3] == '(') ? 4 : 5;
@@ -314,13 +587,17 @@ static inline int css_parse_color(const u8 *s, u32 n, u32 *out) {
             if (!c) return 0;
             i += c;
             if (i < n && s[i] == '%') { pctf[nv] = 1; i++; }
-            else if (hsl && nv == 0) { while (i < n && dom_is_alpha(s[i])) i++; }          /* deg */
+            else if (hsl && nv == 0) {                                                      /* deg, turn, rad, grad */
+                u32 us = i; while (i < n && dom_is_alpha(s[i])) i++;
+                if (css_kw(s + us, i - us, "turn")) num = num * 360; else if (css_kw(s + us, i - us, "rad")) num = num * 5730 / 100;
+                else if (css_kw(s + us, i - us, "grad")) num = num * 9 / 10;
+            }
             v[nv++] = num;
         }
         if (nv < 3) return 0;
         int r, g, b;
         if (!hsl) {
-            r = pctf[0] ? v[0] * 255 / 10000 : v[0] / 100; g = pctf[1] ? v[1] * 255 / 10000 : v[1] / 100; b = pctf[2] ? v[2] * 255 / 10000 : v[2] / 100;
+            r = pctf[0] ? (v[0] * 255 + 5000) / 10000 : v[0] / 100; g = pctf[1] ? (v[1] * 255 + 5000) / 10000 : v[1] / 100; b = pctf[2] ? (v[2] * 255 + 5000) / 10000 : v[2] / 100;   /* 50% is 128, rounded */
         } else {
             int h = v[0] / 100; int sat = v[1] / 10; int l = v[2] / 10;       /* 0..1000 */
             if (sat < 0) sat = 0;
@@ -476,7 +753,20 @@ static inline int css_calc(const u8 *s, u32 n, css_len_t *out, int fpx) {
  X(FLEX_SHRINK,"flex-shrink") X(FLEX_BASIS,"flex-basis") X(JUSTIFY_CONTENT,"justify-content") X(ALIGN_ITEMS,"align-items") \
  X(ALIGN_SELF,"align-self") X(GAP,"gap") X(ROW_GAP,"row-gap") X(COLUMN_GAP,"column-gap") X(GRID_GAP,"grid-gap") X(ORDER,"order") \
  X(GRID_TEMPLATE_COLUMNS,"grid-template-columns") X(TOP,"top") X(LEFT,"left") X(RIGHT,"right") X(BOTTOM,"bottom") \
- X(CLIP,"clip") X(CLIP_PATH,"clip-path")
+ X(CLIP,"clip") X(CLIP_PATH,"clip-path") \
+ X(BORDER_RADIUS,"border-radius") X(BOX_SHADOW,"box-shadow") X(INSET,"inset") \
+ X(CONTENT,"content") X(COUNTER_RESET,"counter-reset") X(COUNTER_INCREMENT,"counter-increment") X(Z_INDEX,"z-index") \
+ X(TEXT_OVERFLOW,"text-overflow") X(ASPECT_RATIO,"aspect-ratio") X(TRANSFORM,"transform") \
+ X(MARGIN_INLINE,"margin-inline") X(MARGIN_BLOCK,"margin-block") X(MARGIN_INLINE_START,"margin-inline-start") X(MARGIN_INLINE_END,"margin-inline-end") \
+ X(MARGIN_BLOCK_START,"margin-block-start") X(MARGIN_BLOCK_END,"margin-block-end") \
+ X(PADDING_INLINE,"padding-inline") X(PADDING_BLOCK,"padding-block") X(PADDING_INLINE_START,"padding-inline-start") X(PADDING_INLINE_END,"padding-inline-end") \
+ X(PADDING_BLOCK_START,"padding-block-start") X(PADDING_BLOCK_END,"padding-block-end") \
+ X(INSET_INLINE,"inset-inline") X(INSET_BLOCK,"inset-block") X(INSET_INLINE_START,"inset-inline-start") X(INSET_INLINE_END,"inset-inline-end") \
+ X(INSET_BLOCK_START,"inset-block-start") X(INSET_BLOCK_END,"inset-block-end") \
+ X(INLINE_SIZE,"inline-size") X(BLOCK_SIZE,"block-size") X(MIN_INLINE_SIZE,"min-inline-size") X(MAX_INLINE_SIZE,"max-inline-size") \
+ X(MIN_BLOCK_SIZE,"min-block-size") X(MAX_BLOCK_SIZE,"max-block-size") \
+ X(BORDER_TOP_LEFT_RADIUS,"border-top-left-radius") X(BORDER_TOP_RIGHT_RADIUS,"border-top-right-radius") \
+ X(BORDER_BOTTOM_LEFT_RADIUS,"border-bottom-left-radius") X(BORDER_BOTTOM_RIGHT_RADIUS,"border-bottom-right-radius")
 
 enum {
     CP_NONE = 0,
@@ -485,6 +775,7 @@ enum {
 #undef X
     CP__COUNT
 };
+#define CSS_CUSTOM_PROP 0xFFF0u         /* css_decl_t.prop of a per-element custom property (--name) -- never a real property id */
 static const char *const css_prop_names[CP__COUNT] = {
     0,
 #define X(id, nm) nm,
@@ -492,7 +783,7 @@ static const char *const css_prop_names[CP__COUNT] = {
 #undef X
 };
 static inline u32 css_prop_id(const u8 *s, u32 n) {
-    if (n < 3 || n > 22) return CP_NONE;
+    if (n < 3 || n > 28) return CP_NONE;
     for (u32 i = 1; i < CP__COUNT; i++) {
         const char *nm = css_prop_names[i];
         u32 k = 0;
@@ -507,8 +798,10 @@ static inline u32 css_prop_id(const u8 *s, u32 n) {
  * ============================================================ */
 static inline void css_reset(void) {
     css_rule_count = css_comp_count = css_decl_count = css_order = 0;
+    css_comp_top = RD_CSS_COMP_MAX; css_has_pe = css_has_counters = 0;
     css_overflowed = 0;
-    css_var_count = 0;
+    css_var_count = 0; css_intern_n = 0;
+    css_scope_reset();
     for (u32 i = 0; i < TG__COUNT; i++) css_by_tag[i] = CSS_NIL;
     for (u32 i = 0; i < CSS_BUCKET_N; i++) { css_by_cls[i] = CSS_NIL; css_by_id[i] = CSS_NIL; }
     css_universal = CSS_NIL;
@@ -543,130 +836,238 @@ static inline int css_parse_nth(const u8 *s, u32 n, int *a, int *b) {
     return 1;
 }
 
+/* ---- identifiers with CSS escapes: .md\:flex  .w-1\/2  #\31 0 (Tailwind and friends live on these) ---- */
+static inline u32 css_ident_end_e(const u8 *s, u32 i, u32 n) {
+    while (i < n) {
+        if (s[i] == '\\' && i + 1 < n) {
+            i++;
+            if (css_hexv(s[i]) >= 0) { int k = 0; while (i < n && k < 6 && css_hexv(s[i]) >= 0) { i++; k++; } if (i < n && css_is_ws(s[i])) i++; }
+            else i++;
+            continue;
+        }
+        if (css_is_ident(s[i])) i++; else break;
+    }
+    return i;
+}
+static inline u32 css_hash_e(const u8 *s, u32 n) {              /* css_hash() of the identifier with its escapes resolved */
+    u32 h = 2166136261u;
+    for (u32 i = 0; i < n; ) {
+        u32 ch;
+        if (s[i] == '\\' && i + 1 < n) {
+            i++;
+            if (css_hexv(s[i]) >= 0) { ch = 0; int k = 0; while (i < n && k < 6 && css_hexv(s[i]) >= 0) { ch = ch * 16 + (u32)css_hexv(s[i]); i++; k++; } if (i < n && css_is_ws(s[i])) i++; }
+            else ch = s[i++];
+        } else ch = s[i++];
+        h ^= (ch & 0xFF); h *= 16777619u;
+    }
+    return h ? h : 1;
+}
+
+typedef struct { u32 ids, cls, tags; } css_spec_t;
+static inline u32 css_spec_val(const css_spec_t *p) { return (p->ids > 255 ? 255u : p->ids) << 16 | (p->cls > 255 ? 255u : p->cls) << 8 | (p->tags > 255 ? 255u : p->tags); }
+
+/* pseudo-classes that need a pointer, a focus, a history or a fullscreen to be true: on a static page they are never true */
+static inline int css_pseudo_never(const u8 *nm, u32 ln) {
+    static const char *const names[] = { "hover", "focus", "active", "visited", "focus-within", "focus-visible", "target", "target-within", "fullscreen",
+        "modal", "popover-open", "picture-in-picture", "indeterminate", "invalid", "user-invalid", "user-valid", "autofill", "-webkit-autofill", "default",
+        "current", "past", "future", "playing", "paused", "local-link", "out-of-range", "-moz-focusring", "open-in-new" };
+    for (u32 i = 0; i < sizeof(names) / sizeof(names[0]); i++) if (css_kw(nm, ln, names[i])) return 1;
+    return 0;
+}
+
+static int css_parse_compound(const u8 *s, u32 n, u32 *pi, css_comp_t *c, css_spec_t *sp, int depth);
+
+/* Parses the argument text of :is()/:where()/:not()/:has() (a comma list of compounds) into a descriptor chained onto `host`. */
+static inline int css_parse_group(const u8 *a, u32 al, int kind, int where, css_comp_t *host, css_spec_t *sp, int depth) {
+    css_comp_t tmp[12]; int nm = 0; css_spec_t best = {0, 0, 0}; u32 bestv = 0;
+    if (depth >= 3) return 0;
+    u32 i = 0;
+    while (i < al) {
+        while (i < al && css_is_ws(a[i])) i++;
+        if (i >= al) break;
+        if (nm >= 12) return 0;
+        css_comp_t *m = &tmp[nm];
+        u8 *z = (u8 *)m; for (u32 k = 0; k < sizeof(*m); k++) z[k] = 0;
+        if (kind == GK_HAS) {                                    /* relative selector: [>+~] compound */
+            m->comb = ' ';
+            if (a[i] == '>' || a[i] == '+' || a[i] == '~') { m->comb = a[i]; i++; while (i < al && css_is_ws(a[i])) i++; }
+        }
+        css_spec_t ms = {0, 0, 0};
+        if (!css_parse_compound(a, al, &i, m, &ms, depth + 1)) return 0;
+        if (m->pe) return 0;
+        u32 v = css_spec_val(&ms);
+        if (nm == 0 || v > bestv) { best = ms; bestv = v; }
+        nm++;
+        while (i < al && css_is_ws(a[i])) i++;
+        if (i < al) { if (a[i] == ',') i++; else return 0; }      /* a combinator inside the argument: not supported */
+    }
+    if (nm == 0) return 0;
+    if (css_comp_top < css_comp_count + (u32)nm + 1) return 0;
+    css_comp_top -= (u32)nm;
+    for (int k = 0; k < nm; k++) RD_CSS_COMPS[css_comp_top + (u32)k] = tmp[k];
+    u32 mfirst = css_comp_top;
+    css_comp_top -= 1;
+    css_comp_t *d = &RD_CSS_COMPS[css_comp_top];
+    u8 *z = (u8 *)d; for (u32 k = 0; k < sizeof(*d); k++) z[k] = 0;
+    d->grp = mfirst; d->alt_n = (u8)nm; d->alt_kind = (u8)kind; d->attr_voff = 0xFFFFFFFFu;
+    if (!(host->pseudo & PS_GROUP)) { host->pseudo |= PS_GROUP; host->grp = css_comp_top; }
+    else { u32 g = host->grp; while (RD_CSS_COMPS[g].attr_voff != 0xFFFFFFFFu) g = RD_CSS_COMPS[g].attr_voff; RD_CSS_COMPS[g].attr_voff = css_comp_top; }
+    if (!where) { sp->ids += best.ids; sp->cls += best.cls; sp->tags += best.tags; }       /* :is/:not/:has take their most specific argument; :where() is free */
+    return 1;
+}
+
+/* Parses one compound selector at s[*pi..n): stops at whitespace, a combinator, a comma or the end. 0 = unsupported. */
+static int css_parse_compound(const u8 *s, u32 n, u32 *pi, css_comp_t *c, css_spec_t *sp, int depth) {
+    u32 i = *pi; int any = 0;
+    for (;;) {
+        if (i >= n) break;
+        u8 ch = s[i];
+        if (ch == '*') { i++; any = 1; continue; }
+        if (ch == '|' ) return 0;                                           /* namespaces */
+        if (css_is_ident(ch) && !css_is_digit(ch) && !any) {
+            u32 e = css_ident_end(s, i, n);
+            u8 nm[16]; u32 ln = e - i; if (ln > 15) ln = 15;
+            for (u32 k = 0; k < ln; k++) nm[k] = css_lc(s[i + k]);
+            u32 t = dom_tag_id(nm, ln);
+            if (t == TG_UNKNOWN) return 0;
+            c->tag = (u16)t; sp->tags++; i = e; any = 1; continue;
+        }
+        if (ch == '.') {
+            u32 e = css_ident_end_e(s, i + 1, n);
+            if (e == i + 1) return 0;
+            if (c->ncls < 2) c->cls[c->ncls++] = css_hash_e(s + i + 1, e - i - 1);
+            sp->cls++; i = e; any = 1; continue;
+        }
+        if (ch == '#') {
+            u32 e = css_ident_end_e(s, i + 1, n);
+            if (e == i + 1) return 0;
+            c->id_hash = css_hash_e(s + i + 1, e - i - 1); sp->ids++; i = e; any = 1; continue;
+        }
+        if (ch == '[') {
+            u32 e = i + 1, nst = e;
+            while (e < n && s[e] != ']') { if (s[e] == '"' || s[e] == '\'') { u8 q = s[e++]; while (e < n && s[e] != q) e++; } e++; }
+            if (e >= n) return 0;
+            u32 j = nst; while (j < e && css_is_ws(s[j])) j++;
+            u32 ae = j; while (ae < e && css_is_ident(s[ae])) ae++;
+            u8 nm[16]; u32 ln = ae - j; if (ln > 15) ln = 15;
+            for (u32 k = 0; k < ln; k++) nm[k] = css_lc(s[j + k]);
+            u32 aid = dom_attr_id(nm, ln);
+            if (aid == AT_NONE) return 0;
+            if (c->attr_id) return 0;                                       /* two attribute tests on one compound: one slot only */
+            c->attr_id = (u8)aid;
+            while (ae < e && css_is_ws(s[ae])) ae++;
+            if (ae >= e) c->attr_op = AOP_EXISTS;
+            else {
+                u8 op = s[ae];
+                if (op == '=') { c->attr_op = AOP_EQ; ae++; }
+                else if (ae + 1 < e && s[ae + 1] == '=') {
+                    c->attr_op = op == '~' ? AOP_WORD : op == '|' ? AOP_DASH : op == '^' ? AOP_PREFIX : op == '$' ? AOP_SUFFIX : op == '*' ? AOP_SUBSTR : 0;
+                    ae += 2;
+                }
+                if (!c->attr_op) return 0;
+                while (ae < e && css_is_ws(s[ae])) ae++;
+                u32 vs = ae, ve;
+                if (ae < e && (s[ae] == '"' || s[ae] == '\'')) { u8 q = s[ae++]; vs = ae; while (ae < e && s[ae] != q) ae++; ve = ae; if (ae < e) ae++; }
+                else { while (ae < e && !css_is_ws(s[ae])) ae++; ve = ae; }
+                while (ae < e && css_is_ws(s[ae])) ae++;
+                if (ae < e && (s[ae] == 'i' || s[ae] == 'I')) c->attr_icase = 1;
+                c->attr_voff = (u32)(s + vs - RD_POOL); c->attr_vlen = (u16)(ve - vs);
+            }
+            sp->cls++; i = e + 1; any = 1; continue;
+        }
+        if (ch == ':') {
+            int dbl = (i + 1 < n && s[i + 1] == ':');
+            u32 st = i + 1 + (dbl ? 1 : 0);
+            u32 e = css_ident_end(s, st, n);
+            u32 ln = e - st;
+            const u8 *nm = s + st;
+            u32 as = 0, ae2 = 0; int has_arg = 0;
+            if (e < n && s[e] == '(') {
+                u32 d = 1; as = e + 1; u32 k = as;
+                while (k < n && d) { if (s[k] == '(') d++; else if (s[k] == ')') d--; k++; }
+                if (d) return 0;
+                ae2 = k - 1; has_arg = 1; e = k;
+            }
+            if (!has_arg && (css_kw(nm, ln, "before") || css_kw(nm, ln, "after"))) {      /* ::before / ::after (and the CSS2 single-colon spelling) */
+                if (c->pe) return 0;
+                c->pe = css_kw(nm, ln, "before") ? PE_BEFORE : PE_AFTER; sp->tags++;
+                i = e; any = 1; continue;
+            }
+            if (dbl) return 0;                                              /* ::marker ::selection ::placeholder ::-webkit-...: not drawn */
+            if (css_kw(nm, ln, "first-child")) c->pseudo |= PS_FIRST;
+            else if (css_kw(nm, ln, "last-child")) c->pseudo |= PS_LAST;
+            else if (css_kw(nm, ln, "only-child")) c->pseudo |= PS_ONLY;
+            else if (css_kw(nm, ln, "first-of-type")) c->pseudo |= PS_TFIRST;
+            else if (css_kw(nm, ln, "last-of-type")) c->pseudo |= PS_TLAST;
+            else if (css_kw(nm, ln, "only-of-type")) c->pseudo |= PS_TONLY;
+            else if (css_kw(nm, ln, "root") || css_kw(nm, ln, "scope")) c->pseudo |= PS_ROOT;
+            else if (css_kw(nm, ln, "empty")) c->pseudo |= PS_EMPTY;
+            else if (css_kw(nm, ln, "link") || css_kw(nm, ln, "any-link")) c->pseudo |= PS_LINK;
+            else if (css_kw(nm, ln, "checked")) c->pseudo |= PS_CHECKED;
+            else if (css_kw(nm, ln, "disabled")) c->pseudo |= PS_DISABLED;
+            else if (css_kw(nm, ln, "enabled")) c->pseudo |= PS_ENABLED;
+            else if (css_kw(nm, ln, "placeholder-shown")) c->pseudo |= PS_PHSHOWN;
+            else if (css_kw(nm, ln, "read-only")) c->pseudo |= PS_READONLY;
+            else if (css_kw(nm, ln, "defined") || css_kw(nm, ln, "valid") || css_kw(nm, ln, "in-range") || css_kw(nm, ln, "optional")) { }   /* true of every element we have */
+            else if (has_arg && (css_kw(nm, ln, "nth-child") || css_kw(nm, ln, "nth-of-type") || css_kw(nm, ln, "nth-last-child") || css_kw(nm, ln, "nth-last-of-type"))) {
+                int a, b;
+                u32 al2 = ae2 - as;
+                for (u32 k = 0; k + 1 < al2; k++) if (css_lc(s[as + k]) == 'o' && css_lc(s[as + k + 1]) == 'f' && k > 0 && css_is_ws(s[as + k - 1])) { al2 = k; break; }   /* "2n+1 of .x": the filter is ignored */
+                if (!css_parse_nth(s + as, al2, &a, &b) || a > 100 || a < -100 || b > 100 || b < -100) return 0;
+                c->pseudo |= PS_NTH; c->nth_a = (signed char)a; c->nth_b = (signed char)b;
+                if (css_kw(nm, ln, "nth-of-type") || css_kw(nm, ln, "nth-last-of-type")) c->pseudo |= PS_NTHT;
+                if (css_kw(nm, ln, "nth-last-child") || css_kw(nm, ln, "nth-last-of-type")) c->pseudo |= PS_NTHL;
+            } else if (has_arg && (css_kw(nm, ln, "is") || css_kw(nm, ln, "matches") || css_kw(nm, ln, "-webkit-any") || css_kw(nm, ln, "-moz-any"))) {
+                if (!css_parse_group(s + as, ae2 - as, GK_IS, 0, c, sp, depth)) return 0;
+            } else if (has_arg && css_kw(nm, ln, "where")) {
+                if (!css_parse_group(s + as, ae2 - as, GK_IS, 1, c, sp, depth)) return 0;
+            } else if (has_arg && css_kw(nm, ln, "not")) {
+                if (!css_parse_group(s + as, ae2 - as, GK_NOT, 0, c, sp, depth)) return 0;
+            } else if (has_arg && css_kw(nm, ln, "has")) {
+                if (!css_parse_group(s + as, ae2 - as, GK_HAS, 0, c, sp, depth)) return 0;
+            } else if (has_arg && (css_kw(nm, ln, "dir"))) {
+                if (!css_kw(s + as, ae2 - as, "ltr")) c->never = 1;
+            } else if (css_pseudo_never(nm, ln)) c->never = 1;
+            else return 0;                                                  /* :lang() :host ... unsupported: the rule is dropped */
+            sp->cls++; i = e; any = 1; continue;
+        }
+        break;
+    }
+    if (!any) return 0;
+    *pi = i;
+    return 1;
+}
+
 /* Parses ONE complex selector (no commas) into compounds at the end of RD_CSS_COMPS. Returns the number of
- * compounds, or 0 if it uses something unsupported (the whole rule is then dropped). */
-static inline int css_parse_selector(const u8 *s, u32 n, u32 *spec_out) {
-    u32 first = css_comp_count, i = 0; int ncomp = 0; u8 comb = 0;
-    u32 ids = 0, cls = 0, tags = 0;
+ * compounds, or 0 if it uses something unsupported (the whole rule is then dropped). *pe_out = ::before/::after of the last compound. */
+static inline int css_parse_selector(const u8 *s, u32 n, u32 *spec_out, u8 *pe_out) {
+    u32 first = css_comp_count, top0 = css_comp_top, i = 0; int ncomp = 0; u8 comb = 0;
+    css_spec_t sp = {0, 0, 0};
+    *pe_out = 0;
     while (i < n && css_is_ws(s[i])) i++;
     while (n && css_is_ws(s[n - 1])) n--;
     while (i < n) {
-        if (css_comp_count >= RD_CSS_COMP_MAX) { css_comp_count = first; return 0; }
-        css_comp_t *c = &RD_CSS_COMPS[css_comp_count];
-        u8 *z = (u8 *)c; for (u32 k = 0; k < sizeof(*c); k++) z[k] = 0;
-        c->comb = comb;
-        int any = 0;
-        for (;;) {
-            if (i >= n) break;
-            u8 ch = s[i];
-            if (ch == '*') { i++; any = 1; continue; }
-            if (css_is_ident(ch) && !css_is_digit(ch) && !any) {
-                u32 e = css_ident_end(s, i, n);
-                u8 nm[16]; u32 ln = e - i; if (ln > 15) ln = 15;
-                for (u32 k = 0; k < ln; k++) nm[k] = css_lc(s[i + k]);
-                u32 t = dom_tag_id(nm, ln);
-                if (t == TG_UNKNOWN) { css_comp_count = first; return 0; }
-                c->tag = (u16)t; tags++; i = e; any = 1; continue;
-            }
-            if (ch == '.') {
-                u32 e = css_ident_end(s, i + 1, n);
-                if (e == i + 1) { css_comp_count = first; return 0; }
-                if (c->ncls < 2) c->cls[c->ncls++] = css_hash(s + i + 1, e - i - 1);
-                cls++; i = e; any = 1; continue;
-            }
-            if (ch == '#') {
-                u32 e = css_ident_end(s, i + 1, n);
-                if (e == i + 1) { css_comp_count = first; return 0; }
-                c->id_hash = css_hash(s + i + 1, e - i - 1); ids++; i = e; any = 1; continue;
-            }
-            if (ch == '[') {
-                u32 e = i + 1, nst = e;
-                while (e < n && s[e] != ']') { if (s[e] == '"' || s[e] == '\'') { u8 q = s[e++]; while (e < n && s[e] != q) e++; } e++; }
-                if (e >= n) { css_comp_count = first; return 0; }
-                u32 j = nst; while (j < e && css_is_ws(s[j])) j++;
-                u32 ae = j; while (ae < e && css_is_ident(s[ae])) ae++;
-                u8 nm[16]; u32 ln = ae - j; if (ln > 15) ln = 15;
-                for (u32 k = 0; k < ln; k++) nm[k] = css_lc(s[j + k]);
-                u32 aid = dom_attr_id(nm, ln);
-                if (aid == AT_NONE) { css_comp_count = first; return 0; }
-                c->attr_id = (u8)aid;
-                while (ae < e && css_is_ws(s[ae])) ae++;
-                if (ae >= e) c->attr_op = AOP_EXISTS;
-                else {
-                    u8 op = s[ae];
-                    if (op == '=') { c->attr_op = AOP_EQ; ae++; }
-                    else if (ae + 1 < e && s[ae + 1] == '=') {
-                        c->attr_op = op == '~' ? AOP_WORD : op == '|' ? AOP_DASH : op == '^' ? AOP_PREFIX : op == '$' ? AOP_SUFFIX : op == '*' ? AOP_SUBSTR : 0;
-                        ae += 2;
-                    }
-                    if (!c->attr_op) { css_comp_count = first; return 0; }
-                    while (ae < e && css_is_ws(s[ae])) ae++;
-                    u32 vs = ae, ve;
-                    if (ae < e && (s[ae] == '"' || s[ae] == '\'')) { u8 q = s[ae++]; vs = ae; while (ae < e && s[ae] != q) ae++; ve = ae; if (ae < e) ae++; }
-                    else { while (ae < e && !css_is_ws(s[ae])) ae++; ve = ae; }
-                    while (ae < e && css_is_ws(s[ae])) ae++;
-                    if (ae < e && (s[ae] == 'i' || s[ae] == 'I')) c->attr_icase = 1;
-                    c->attr_voff = (u32)(s + vs - RD_POOL); c->attr_vlen = (u16)(ve - vs);
-                }
-                cls++; i = e + 1; any = 1; continue;
-            }
-            if (ch == ':') {
-                if (i + 1 < n && s[i + 1] == ':') { css_comp_count = first; return 0; }          /* ::before, ::after... */
-                u32 e = css_ident_end(s, i + 1, n);
-                u32 ln = e - i - 1;
-                const u8 *nm = s + i + 1;
-                u32 as = 0, ae2 = 0; int has_arg = 0;
-                if (e < n && s[e] == '(') {
-                    u32 d = 1; as = e + 1; u32 k = as;
-                    while (k < n && d) { if (s[k] == '(') d++; else if (s[k] == ')') d--; k++; }
-                    if (d) { css_comp_count = first; return 0; }
-                    ae2 = k - 1; has_arg = 1; e = k;
-                }
-                if (css_kw(nm, ln, "first-child") || css_kw(nm, ln, "first-of-type")) c->pseudo |= PS_FIRST;
-                else if (css_kw(nm, ln, "last-child") || css_kw(nm, ln, "last-of-type")) c->pseudo |= PS_LAST;
-                else if (css_kw(nm, ln, "only-child") || css_kw(nm, ln, "only-of-type")) c->pseudo |= PS_ONLY;
-                else if (css_kw(nm, ln, "root")) c->pseudo |= PS_ROOT;
-                else if (css_kw(nm, ln, "empty")) c->pseudo |= PS_EMPTY;
-                else if (css_kw(nm, ln, "link") || css_kw(nm, ln, "any-link")) c->pseudo |= PS_LINK;
-                else if (css_kw(nm, ln, "checked")) c->pseudo |= PS_CHECKED;
-                else if (css_kw(nm, ln, "disabled")) c->pseudo |= PS_DISABLED;
-                else if (has_arg && (css_kw(nm, ln, "nth-child") || css_kw(nm, ln, "nth-of-type"))) {
-                    int a, b;
-                    if (!css_parse_nth(s + as, ae2 - as, &a, &b) || a > 100 || a < -100 || b > 100 || b < -100) { css_comp_count = first; return 0; }
-                    c->pseudo |= PS_NTH; c->nth_a = (signed char)a; c->nth_b = (signed char)b;
-                } else if (has_arg && css_kw(nm, ln, "not")) {
-                    const u8 *a = s + as; u32 al = ae2 - as;
-                    while (al && css_is_ws(a[0])) { a++; al--; }
-                    while (al && css_is_ws(a[al - 1])) al--;
-                    if (al < 2) { css_comp_count = first; return 0; }
-                    if (a[0] == '.') { c->neg_kind = 2; c->neg_val = css_hash(a + 1, al - 1); }
-                    else if (a[0] == '#') { c->neg_kind = 3; c->neg_val = css_hash(a + 1, al - 1); }
-                    else if (css_is_ident(a[0])) {
-                        u8 tn[16]; u32 tl = al > 15 ? 15 : al;
-                        for (u32 k = 0; k < tl; k++) tn[k] = css_lc(a[k]);
-                        u32 t = dom_tag_id(tn, tl);
-                        if (t == TG_UNKNOWN) { css_comp_count = first; return 0; }
-                        c->neg_kind = 1; c->neg_val = t;
-                    } else { css_comp_count = first; return 0; }
-                    c->pseudo |= PS_NOT;
-                } else { css_comp_count = first; return 0; }                         /* :hover :focus :is() ... never match / unsupported */
-                cls++; i = e; any = 1; continue;
-            }
-            break;
-        }
-        if (!any) { css_comp_count = first; return 0; }
-        css_comp_count++; ncomp++;
-        /* what follows: a combinator, or the end */
+        if (css_comp_count + 1 >= css_comp_top) goto fail;
+        css_comp_t c;
+        u8 *z = (u8 *)&c; for (u32 k = 0; k < sizeof(c); k++) z[k] = 0;
+        c.comb = comb;
+        if (!css_parse_compound(s, n, &i, &c, &sp, 0)) goto fail;
+        if (c.never) goto fail;                                              /* a hover rule on a static page: nothing to do */
+        RD_CSS_COMPS[css_comp_count++] = c; ncomp++;
+        if (c.pe) { if (i < n) goto fail; *pe_out = c.pe; }                  /* ::before must end the selector */
         int saw_ws = 0;
         while (i < n && css_is_ws(s[i])) { i++; saw_ws = 1; }
         if (i >= n) break;
         if (s[i] == '>' || s[i] == '+' || s[i] == '~') { comb = s[i]; i++; while (i < n && css_is_ws(s[i])) i++; }
         else if (saw_ws) comb = ' ';
-        else { css_comp_count = first; return 0; }
+        else goto fail;
     }
-    if (ncomp == 0) { css_comp_count = first; return 0; }
-    *spec_out = (ids > 255 ? 255u : ids) << 16 | (cls > 255 ? 255u : cls) << 8 | (tags > 255 ? 255u : tags);
+    if (ncomp == 0) goto fail;
+    *spec_out = css_spec_val(&sp);
     return ncomp;
+fail:
+    css_comp_count = first; css_comp_top = top0;
+    return 0;
 }
 
 static inline void css_bucket_add(u32 ri) {
@@ -698,6 +1099,15 @@ static inline int css_next_decl(const u8 *base, u32 *pi, u32 end, u32 *ns, u32 *
             else if (c == ')') { if (depth) depth--; }
             else if (c == ':' && colon == end && depth == 0) colon = k;
             else if (c == ';' && depth == 0) { stop = k; break; }
+            else if (c == '{' && depth == 0) {                         /* CSS nesting: `& a { ... }` is a rule, not a declaration -- skip all of it */
+                int bd = 0; u8 bq = 0; u32 m = k;
+                for (; m < end; m++) {
+                    u8 d = base[m];
+                    if (bq) { if (d == bq) bq = 0; continue; }
+                    if (d == '"' || d == '\'') bq = d; else if (d == '{') bd++; else if (d == '}' && --bd == 0) break;
+                }
+                colon = end; stop = m < end ? m + 1 : end; break;
+            }
         }
         i = stop;
         if (colon >= stop) continue;
@@ -740,6 +1150,98 @@ static inline int css_is_rootish(u32 first, int ncomp) {
     return c->tag == 0 && !c->ncls && !c->id_hash && !c->pseudo && !c->attr_id;
 }
 
+static inline int css_media_eval(const u8 *s, u32 n);
+static inline void css_add_rule(u8 *b, u32 ss, u32 se, u32 ds, u32 de, int origin);
+
+/* ---- CSS nesting: .card { color: red; & h3 { ... } .dark & { ... } > p { ... } @media (...) { ... } } ----
+ * A nested rule is turned into an ordinary one by writing its full selector into the pool (the parent's text stands in for each
+ * `&`; with no `&` the parent is prepended as an ancestor) and handing that to css_add_rule(), which means all the matching, the
+ * specificity and the :is() grouping machinery are the existing ones. A parent that is a selector list is wrapped in :is(). */
+static int css_nest_depth;
+static inline int css_has_top_comma(const u8 *s, u32 n) {
+    int depth = 0; u8 q = 0;
+    for (u32 i = 0; i < n; i++) {
+        u8 c = s[i];
+        if (q) { if (c == q) q = 0; }
+        else if (c == '"' || c == '\'') q = c;
+        else if (c == '(' || c == '[') depth++;
+        else if (c == ')' || c == ']') { if (depth) depth--; }
+        else if (c == ',' && depth == 0) return 1;
+    }
+    return 0;
+}
+static inline void css_add_nested(u8 *b, u32 ss, u32 se, u32 ds, u32 de, int origin) {
+    if (css_nest_depth >= 4) return;
+    u32 i = ds, seg = ds; int depth = 0; u8 q = 0;
+    for (; i < de; i++) {
+        u8 c = b[i];
+        if (q) { if (c == q) q = 0; continue; }
+        if (c == '"' || c == '\'') q = c;
+        else if (c == '(' || c == '[') depth++;
+        else if (c == ')' || c == ']') { if (depth) depth--; }
+        else if (c == ';' && depth == 0) seg = i + 1;
+        else if (c == '{' && depth == 0) {
+            u32 k = css_match_brace(b, i, de);
+            u32 ps = seg, pn = i;
+            while (ps < pn && css_is_ws(b[ps])) ps++;
+            while (pn > ps && css_is_ws(b[pn - 1])) pn--;
+            u32 body0 = i + 1, body1 = k;
+            i = k; seg = k + 1;
+            if (pn <= ps) continue;
+            if (b[ps] == '@') {                                              /* @media / @supports / @container / @layer inside a rule */
+                u32 ne = css_ident_end(b, ps + 1, pn), nl = ne - ps - 1; int ok = 0;
+                if (css_kw(b + ps + 1, nl, "media")) ok = css_media_eval(b + ne, pn - ne);
+                else if (css_kw(b + ps + 1, nl, "container")) { u32 qq = ne; while (qq < pn && b[qq] != '(') qq++; ok = css_media_eval(b + qq, pn - qq); }
+                else if (css_kw(b + ps + 1, nl, "supports") || css_kw(b + ps + 1, nl, "layer") || css_kw(b + ps + 1, nl, "scope")) ok = 1;
+                if (ok) { css_nest_depth++; css_add_rule(b, ss, se, body0, body1, origin); css_nest_depth--; }
+                continue;
+            }
+            /* the parent selector, trimmed */
+            u32 pa = ss, pz = se;
+            while (pa < pz && css_is_ws(b[pa])) pa++;
+            while (pz > pa && css_is_ws(b[pz - 1])) pz--;
+            if (pz <= pa) continue;
+            int wrap = css_has_top_comma(b + pa, pz - pa);
+            u32 start = dom_pool_len, limit = start + 700;
+            if (limit + 16 >= RD_POOL_SIZE) { css_overflowed = 1; continue; }
+            u32 o = start; int ok = 1;
+            u32 cs = ps;
+            while (cs <= pn && ok) {                                         /* each selector of the nested rule's own list */
+                u32 ce = cs; int d2 = 0; u8 q2 = 0;
+                while (ce < pn) {
+                    u8 d = b[ce];
+                    if (q2) { if (d == q2) q2 = 0; }
+                    else if (d == '"' || d == '\'') q2 = d;
+                    else if (d == '(' || d == '[') d2++;
+                    else if (d == ')' || d == ']') { if (d2) d2--; }
+                    else if (d == ',' && d2 == 0) break;
+                    ce++;
+                }
+                u32 a = cs, z = ce;
+                while (a < z && css_is_ws(b[a])) a++;
+                while (z > a && css_is_ws(b[z - 1])) z--;
+                if (z > a) {
+                    int has_amp = 0;
+                    for (u32 k2 = a; k2 < z; k2++) if (b[k2] == '&') { has_amp = 1; break; }
+                    if (o > start) RD_POOL[o++] = ',';
+                    u32 need = (z - a) + (pz - pa + 4) * (has_amp ? 4 : 1) + 4;
+                    if (o + need >= limit) { ok = 0; break; }
+                    #define PUT_PARENT() do { if (wrap) { RD_POOL[o++] = ':'; RD_POOL[o++] = 'i'; RD_POOL[o++] = 's'; RD_POOL[o++] = '('; } \
+                        { for (u32 k3 = pa; k3 < pz; k3++) { RD_POOL[o++] = b[k3]; } } if (wrap) { RD_POOL[o++] = ')'; } } while (0)
+                    if (has_amp) { for (u32 k2 = a; k2 < z; k2++) { if (b[k2] == '&') PUT_PARENT(); else RD_POOL[o++] = b[k2]; } }
+                    else { PUT_PARENT(); RD_POOL[o++] = ' '; for (u32 k2 = a; k2 < z; k2++) RD_POOL[o++] = b[k2]; }
+                    #undef PUT_PARENT
+                }
+                cs = ce + 1;
+            }
+            if (!ok || o == start) { css_overflowed = ok ? css_overflowed : 1; continue; }
+            dom_pool_len = o; RD_POOL[dom_pool_len++] = ' ';
+            u32 bo = (u32)(b - RD_POOL);
+            css_nest_depth++; css_add_rule(RD_POOL, start, o, bo + body0, bo + body1, origin); css_nest_depth--;
+        }
+    }
+}
+
 static inline void css_add_rule(u8 *b, u32 ss, u32 se, u32 ds, u32 de, int origin) {
     u32 r0 = css_rule_count; int rootish = 0;
     u32 i = ss;
@@ -755,14 +1257,16 @@ static inline void css_add_rule(u8 *b, u32 ss, u32 se, u32 ds, u32 de, int origi
             i++;
         }
         u32 en = i; if (i < se) i++;
-        u32 spec;
+        u32 spec; u8 pe;
         u32 cf = css_comp_count;
-        int nc = css_parse_selector(b + st, en - st, &spec);
+        int nc = css_parse_selector(b + st, en - st, &spec, &pe);
         if (nc > 0 && css_rule_count < RD_CSS_RULE_MAX) {
             css_rule_t *r = &RD_CSS_RULES[css_rule_count];
             r->comp_first = cf; r->ncomp = (u8)nc; r->spec = spec | ((u32)origin << 28);
             r->order = css_order++; r->ndecl = 0; r->decl_first = 0; r->next = CSS_NIL;
-            if (css_is_rootish(cf, nc)) rootish = 1;
+            r->pe = pe; r->pad[0] = r->pad[1] = r->pad[2] = 0;
+            if (pe) css_has_pe = 1;
+            else if (css_is_rootish(cf, nc)) rootish = 1;
             css_rule_count++;
         } else if (nc > 0) { css_comp_count = cf; css_overflowed = 1; }   /* rule table full: this rule is dropped */
     }
@@ -772,18 +1276,26 @@ static inline void css_add_rule(u8 *b, u32 ss, u32 se, u32 ds, u32 de, int origi
     while (css_next_decl(b, &p, de, &ns, &nn, &vs, &vn, &imp)) {
         if (nn > 2 && b[ns] == '-' && b[ns + 1] == '-') {                 /* custom property */
             if (rootish) css_var_set(css_hash(b + ns, nn), bo + vs, vn);
+            else if (nn < 256 && vs - ns < 256 && vn < 0x1000000u && css_decl_count < RD_CSS_DECL_MAX) {
+                /* per-element custom property: the name and the value are both still in the pool, so the declaration only
+                 * has to say where. voff = name, pad = name length, vlen = (value length << 8) | (distance name -> value). */
+                css_decl_t *d = &RD_CSS_DECLS[css_decl_count++];
+                d->prop = CSS_CUSTOM_PROP; d->imp = (u8)imp; d->pad = (u8)nn; d->voff = bo + ns; d->vlen = (vn << 8) | (vs - ns);
+            }
             continue;
         }
         u32 pid = css_prop_id(b + ns, nn);
         if (pid == CP_NONE || css_decl_count >= RD_CSS_DECL_MAX) continue;
+        if (pid == CP_COUNTER_RESET || pid == CP_COUNTER_INCREMENT) css_has_counters = 1;
         css_decl_t *d = &RD_CSS_DECLS[css_decl_count++];
         d->prop = (u16)pid; d->imp = (u8)imp; d->pad = 0; d->voff = bo + vs; d->vlen = vn;
     }
     u32 nd = css_decl_count - d0;
     for (u32 r = r0; r < css_rule_count; r++) {
         RD_CSS_RULES[r].decl_first = d0; RD_CSS_RULES[r].ndecl = (u16)(nd > 65535 ? 65535 : nd);
-        css_bucket_add(r);
+        if (nd) css_bucket_add(r);                                   /* a rule that only has nested rules inside has nothing to match for */
     }
+    css_add_nested(b, ss, se, ds, de, origin);
 }
 
 /* ---- @media ---- */
@@ -796,7 +1308,7 @@ static inline int css_media_feature(const u8 *s, u32 n) {         /* s = inside 
         if (s[i] == '<' || s[i] == '>') {
             int lt = s[i] == '<', eq = (s[i + 1] == '='); u32 vs = i + 1 + (eq ? 1 : 0);
             u32 e = i; while (e && css_is_ws(s[e - 1])) e--;
-            int dim = css_kw(s, e, "width") ? vw : css_kw(s, e, "height") ? vh : -1;
+            int dim = (css_kw(s, e, "width") || css_kw(s, e, "inline-size")) ? vw : (css_kw(s, e, "height") || css_kw(s, e, "block-size")) ? vh : -1;
             if (dim < 0) return 0;
             while (vs < n && css_is_ws(s[vs])) vs++;
             int v; u32 c = css_num(s + vs, n - vs, &v); if (!c) return 0;
@@ -813,11 +1325,11 @@ static inline int css_media_feature(const u8 *s, u32 n) {         /* s = inside 
     int v = 0; u32 c = css_num(val, vl, &v);
     int px = 0;
     if (c) { px = v / 100; if (css_kw(val + c, vl - c, "em") || css_kw(val + c, vl - c, "rem")) px = v * 16 / 100; }
-    if (css_kw(s, fe, "min-width")) return c && vw >= px;
-    if (css_kw(s, fe, "max-width")) return c && vw <= px;
-    if (css_kw(s, fe, "width")) return c && vw == px;
-    if (css_kw(s, fe, "min-height")) return c && vh >= px;
-    if (css_kw(s, fe, "max-height")) return c && vh <= px;
+    if (css_kw(s, fe, "min-width") || css_kw(s, fe, "min-inline-size")) return c && vw >= px;
+    if (css_kw(s, fe, "max-width") || css_kw(s, fe, "max-inline-size")) return c && vw <= px;
+    if (css_kw(s, fe, "width") || css_kw(s, fe, "inline-size")) return c && vw == px;
+    if (css_kw(s, fe, "min-height") || css_kw(s, fe, "min-block-size")) return c && vh >= px;
+    if (css_kw(s, fe, "max-height") || css_kw(s, fe, "max-block-size")) return c && vh <= px;
     if (css_kw(s, fe, "orientation")) return css_kw(val, vl, "landscape") ? vw >= vh : vw < vh;
     if (css_kw(s, fe, "prefers-color-scheme")) return css_kw(val, vl, "light");
     if (css_kw(s, fe, "prefers-reduced-motion")) return css_kw(val, vl, "no-preference");
@@ -872,7 +1384,11 @@ static inline void css_parse_range(u8 *b, u32 i, u32 end, int origin, int depth)
             u32 nl = ne - i - 1;
             if (depth < 4) {
                 if (css_kw(b + i + 1, nl, "media")) { if (css_media_eval(b + ne, j - ne)) css_parse_range(b, j + 1, k, origin, depth + 1); }
-                else if (css_kw(b + i + 1, nl, "supports") || css_kw(b + i + 1, nl, "layer") || css_kw(b + i + 1, nl, "document"))
+                else if (css_kw(b + i + 1, nl, "container")) {          /* @container [name] (min-width: 400px): judged against the viewport -- there are no container boxes at parse time */
+                    u32 qq = ne; while (qq < j && b[qq] != '(') qq++;
+                    if (css_media_eval(b + qq, j - qq)) css_parse_range(b, j + 1, k, origin, depth + 1);
+                }
+                else if (css_kw(b + i + 1, nl, "supports") || css_kw(b + i + 1, nl, "layer") || css_kw(b + i + 1, nl, "document") || css_kw(b + i + 1, nl, "scope"))
                     css_parse_range(b, j + 1, k, origin, depth + 1);
             }
             i = k + 1; continue;
@@ -931,7 +1447,10 @@ static const char css_ua_sheet[] =
 "input[type=hidden]{display:none}"
 "img{border:0}"
 "summary{display:block;padding-left:1.6em}details>summary{font-weight:bold}"
-"progress,meter{border:1px solid #808080;background-color:#E0E0E0}";
+"progress,meter{border:1px solid #808080;background-color:#E0E0E0}"
+"dialog[open]{display:block;margin:1em auto;padding:1em;border:2px solid #000000;background-color:#FFFFFF;width:70%}"
+"kbd{border:1px solid #808080;background-color:#EEEEEE;padding:0 3px;border-radius:3px}"
+"abbr[title],acronym[title]{text-decoration:underline}";
 
 /* ============================================================
  * matching
@@ -982,9 +1501,57 @@ static inline int css_attr_match(u32 node, const css_comp_t *c) {
     #undef CMP
     return 0;
 }
-static inline int css_comp_ok(u32 node, const css_comp_t *c) {
+static int css_comp_ok(u32 node, const css_comp_t *c);
+
+/* :has(): does `node` have a descendant / child / following sibling that matches member `m`? Bounded: a page that asks for
+ * body:has(...) must not turn every style computation into a walk of the whole document. */
+static int css_has_ok(u32 node, const css_comp_t *m) {
+    rd_node_t *n = &RD_NODES[node];
+    int budget = 3000;
+    if (m->comb == '>') {
+        for (u32 ch = n->first; ch; ch = RD_NODES[ch].next) if (RD_NODES[ch].kind == RDK_ELEM && css_comp_ok(ch, m)) return 1;
+        return 0;
+    }
+    if (m->comb == '+' || m->comb == '~') {
+        for (u32 ch = n->next; ch; ch = RD_NODES[ch].next) {
+            if (RD_NODES[ch].kind != RDK_ELEM) continue;
+            if (css_comp_ok(ch, m)) return 1;
+            if (m->comb == '+') return 0;
+        }
+        return 0;
+    }
+    u32 c = n->first;
+    while (c && budget-- > 0) {
+        if (RD_NODES[c].kind == RDK_ELEM && css_comp_ok(c, m)) return 1;
+        if (RD_NODES[c].first) { c = RD_NODES[c].first; continue; }
+        while (c && c != node && !RD_NODES[c].next) c = RD_NODES[c].parent;
+        if (!c || c == node) return 0;
+        c = RD_NODES[c].next;
+    }
+    return 0;
+}
+
+/* every :is()/:where()/:not()/:has() group hanging off a compound must hold */
+static inline int css_groups_ok(u32 node, u32 g) {
+    for (; g != 0xFFFFFFFFu; g = RD_CSS_COMPS[g].attr_voff) {
+        const css_comp_t *d = &RD_CSS_COMPS[g];
+        int any = 0;
+        for (u32 k = 0; k < d->alt_n && !any; k++) {
+            const css_comp_t *m = &RD_CSS_COMPS[d->grp + k];
+            any = (d->alt_kind == GK_HAS) ? css_has_ok(node, m) : (RD_NODES[node].kind == RDK_ELEM && css_comp_ok(node, m));
+        }
+        if (d->alt_kind == GK_NOT) { if (any) return 0; }
+        else if (!any) return 0;
+    }
+    return 1;
+}
+
+static inline int css_is_form_control(u32 tag) { return tag == TG_INPUT || tag == TG_BUTTON || tag == TG_SELECT || tag == TG_TEXTAREA || tag == TG_OPTION || tag == TG_OPTGROUP || tag == TG_FIELDSET; }
+
+static int css_comp_ok(u32 node, const css_comp_t *c) {
     rd_node_t *n = &RD_NODES[node];
     if (n->kind != RDK_ELEM) return 0;
+    if (c->never) return 0;
     if (c->tag && n->tag != c->tag) return 0;
     if (c->id_hash) {
         u32 len; const u8 *v = dom_attr(node, AT_ID, &len);
@@ -993,35 +1560,45 @@ static inline int css_comp_ok(u32 node, const css_comp_t *c) {
     for (u32 i = 0; i < c->ncls; i++) if (!css_has_class(node, c->cls[i])) return 0;
     if (c->attr_id && !css_attr_match(node, c)) return 0;
     if (c->pseudo) {
-        u16 ps = c->pseudo;
+        u32 ps = c->pseudo;
         if (ps & PS_ROOT) { if (node != dom_html) return 0; }
         if (ps & PS_EMPTY) { if (n->first) return 0; }
         if (ps & PS_LINK) { if (n->tag != TG_A && n->tag != TG_AREA) return 0; if (!dom_has_attr(node, AT_HREF)) return 0; }
         if (ps & PS_CHECKED) { if (!dom_has_attr(node, AT_CHECKED) && !dom_has_attr(node, AT_SELECTED)) return 0; }
         if (ps & PS_DISABLED) { if (!dom_has_attr(node, AT_DISABLED)) return 0; }
-        if (ps & (PS_FIRST | PS_LAST | PS_ONLY | PS_NTH)) {
-            u32 p = n->parent; int pos = 0, total = 0, found = 0;
+        if (ps & PS_ENABLED) { if (!css_is_form_control(n->tag) || dom_has_attr(node, AT_DISABLED)) return 0; }
+        if (ps & PS_READONLY) {                                          /* everything but an editable field is read-only */
+            if (n->tag == TG_INPUT || n->tag == TG_TEXTAREA) { if (!dom_has_attr(node, AT_READONLY) && !dom_has_attr(node, AT_DISABLED)) return 0; }
+        }
+        if (ps & PS_PHSHOWN) {
+            if (n->tag != TG_INPUT && n->tag != TG_TEXTAREA) return 0;
+            if (!dom_has_attr(node, AT_PLACEHOLDER)) return 0;
+            u32 vl; const u8 *vv = dom_attr(node, AT_VALUE, &vl); (void)vv; if (vl) return 0;
+        }
+        if (ps & (PS_FIRST | PS_LAST | PS_ONLY | PS_NTH | PS_TFIRST | PS_TLAST | PS_TONLY)) {
+            u32 p = n->parent; int pos = 0, total = 0, tpos = 0, ttotal = 0, found = 0;
             for (u32 ch = RD_NODES[p].first; ch; ch = RD_NODES[ch].next) {
                 if (RD_NODES[ch].kind != RDK_ELEM) continue;
-                total++; if (ch == node) { pos = total; found = 1; }
+                total++;
+                if (RD_NODES[ch].tag == n->tag) ttotal++;
+                if (ch == node) { pos = total; tpos = ttotal; found = 1; }
             }
             if (!found) return 0;
             if ((ps & PS_FIRST) && pos != 1) return 0;
             if ((ps & PS_LAST) && pos != total) return 0;
             if ((ps & PS_ONLY) && total != 1) return 0;
+            if ((ps & PS_TFIRST) && tpos != 1) return 0;
+            if ((ps & PS_TLAST) && tpos != ttotal) return 0;
+            if ((ps & PS_TONLY) && ttotal != 1) return 0;
             if (ps & PS_NTH) {
+                int idx = (ps & PS_NTHT) ? tpos : pos;
+                if (ps & PS_NTHL) idx = ((ps & PS_NTHT) ? ttotal : total) - idx + 1;
                 int a = c->nth_a, b = c->nth_b;
-                if (a == 0) { if (pos != b) return 0; }
-                else { int d = pos - b; if (d % a != 0 || d / a < 0) return 0; }
+                if (a == 0) { if (idx != b) return 0; }
+                else { int d = idx - b; if (d % a != 0 || d / a < 0) return 0; }
             }
         }
-        if (ps & PS_NOT) {
-            int hit = 0;
-            if (c->neg_kind == 1) hit = n->tag == c->neg_val;
-            else if (c->neg_kind == 2) hit = css_has_class(node, c->neg_val);
-            else if (c->neg_kind == 3) { u32 len; const u8 *v = dom_attr(node, AT_ID, &len); hit = v && css_hash(v, len) == c->neg_val; }
-            if (hit) return 0;
-        }
+        if ((ps & PS_GROUP) && !css_groups_ok(node, c->grp)) return 0;
     }
     return 1;
 }
@@ -1051,6 +1628,8 @@ static inline void css_style_init(css_style_t *s) {
     s->width = s->height = s->minw = s->minh = s->maxw = s->maxh = s->flex_basis = css_len_auto();
     s->flex_shrink = 10; s->align_items = AI_STRETCH; s->align_self = AI_AUTO;
     s->list_style = LS_DISC;
+    s->bg2 = CSS_NOCOLOR; s->sh_color = CSS_NOCOLOR; s->backdrop = 0xFFFFFFu; s->alpha = 255;
+    for (int i = 0; i < 4; i++) s->off[i] = css_len_auto();
 }
 static inline void css_style_inherit(css_style_t *s, const css_style_t *par) {
     css_style_init(s);
@@ -1060,6 +1639,7 @@ static inline void css_style_inherit(css_style_t *s, const css_style_t *par) {
     s->text_transform = par->text_transform; s->list_style = par->list_style; s->lh = par->lh; s->lh_mode = par->lh_mode;
     s->border_collapse = par->border_collapse; s->spacing_x = par->spacing_x; s->spacing_y = par->spacing_y;
     s->text_indent = par->text_indent; s->hidden_text = par->hidden_text;
+    s->backdrop = par->backdrop; s->vscope = par->vscope;
 }
 
 static inline int css_cell_for(int fpx) {
@@ -1192,8 +1772,72 @@ static inline int css_gradient_color(const u8 *v, u32 n, u32 *out) {
     return 0;
 }
 
+static inline u32 css_mix(u32 c, u32 back, int a255) {          /* colour c at opacity a255 over colour `back` */
+    if (a255 >= 255) return c;
+    int r = (int)((c >> 16) & 255), g = (int)((c >> 8) & 255), b = (int)(c & 255);
+    int br = (int)((back >> 16) & 255), bg = (int)((back >> 8) & 255), bb = (int)(back & 255);
+    r = (r * a255 + br * (255 - a255)) / 255; g = (g * a255 + bg * (255 - a255)) / 255; b = (b * a255 + bb * (255 - a255)) / 255;
+    return (u32)((r << 16) | (g << 8) | b);
+}
+static inline int css_has_word(const u8 *v, u32 n, const char *w) {
+    u32 wl = 0; while (w[wl]) wl++;
+    for (u32 i = 0; i + wl <= n; i++) { u32 k = 0; while (k < wl && css_lc(v[i + k]) == (u8)w[k]) k++; if (k == wl) return 1; }
+    return 0;
+}
+/* linear-gradient(<direction>?, c1, c2, ...) -> the first two colour stops and a direction:
+ * *dir = 1 vertical (c1 on top), 2 horizontal (c1 on the left). Returns 0 when there are not two colours. */
+static inline int css_gradient2(const u8 *v, u32 n, u32 *c1, u32 *c2, u8 *dir) {
+    u32 i = 0; while (i < n && v[i] != '(') i++;
+    i++;
+    u32 cols[2]; int nc = 0, first = 1, d = 1;                 /* d: 1 to bottom, 2 to right, 3 to top, 4 to left */
+    while (i < n && nc < 2) {
+        u32 st = i; int dp = 0;
+        while (i < n && !(v[i] == ',' && dp == 0) && !(v[i] == ')' && dp == 0)) { if (v[i] == '(') dp++; else if (v[i] == ')') dp--; i++; }
+        u32 en = i; while (en > st && css_is_ws(v[en - 1])) en--;
+        u32 k = st; while (k < en && css_is_ws(v[k])) k++;
+        u32 sp = k, dd = 0; while (sp < en && !(css_is_ws(v[sp]) && dd == 0)) { if (v[sp] == '(') dd++; else if (v[sp] == ')') dd--; sp++; }
+        u32 c;
+        if (sp > k && css_parse_color(v + k, sp - k, &c)) cols[nc++] = c;
+        else if (first && en > k) {
+            if (css_has_word(v + k, en - k, "to ")) {
+                if (css_has_word(v + k, en - k, "right")) d = 2;
+                else if (css_has_word(v + k, en - k, "left")) d = 4;
+                else if (css_has_word(v + k, en - k, "top")) d = 3;
+                else d = 1;
+            } else {
+                int num; u32 cn = css_num(v + k, en - k, &num);
+                if (cn && css_has_word(v + k + cn, en - k - cn, "deg")) {
+                    int deg = (num / 100) % 360; if (deg < 0) deg += 360;
+                    d = (deg < 45 || deg >= 315) ? 3 : deg < 135 ? 2 : deg < 225 ? 1 : 4;
+                }
+            }
+        }
+        first = 0;
+        if (i < n && v[i] == ')') break;
+        i++;
+    }
+    if (nc < 2) return 0;
+    if (d == 3 || d == 4) { *c1 = cols[1]; *c2 = cols[0]; } else { *c1 = cols[0]; *c2 = cols[1]; }
+    *dir = (d == 2 || d == 4) ? 2 : 1;
+    return 1;
+}
+
+/* A value that must outlive css_apply() has to live in the pool; the ones that arrived through var() were expanded onto the stack. */
+static inline int css_intern(const u8 *v, u32 n, u32 *off) {
+    if (v >= RD_POOL && v + n <= RD_POOL + RD_POOL_SIZE) { *off = (u32)(v - RD_POOL); return 1; }
+    u32 h = css_hash(v, n) ^ n;
+    for (u32 i = 0; i < css_intern_n; i++) if (css_intern_hash[i] == h) { *off = css_intern_off[i]; return 1; }
+    if (css_intern_n >= CSS_INTERN_MAX || dom_pool_len + n + 16 >= RD_POOL_SIZE) return 0;
+    *off = dom_pool_len;
+    for (u32 i = 0; i < n; i++) RD_POOL[dom_pool_len++] = v[i];
+    RD_POOL[dom_pool_len++] = ' ';
+    css_intern_hash[css_intern_n] = h; css_intern_off[css_intern_n] = *off; css_intern_n++;
+    return 1;
+}
+
 static inline void css_apply(css_style_t *s, u32 prop, const u8 *v, u32 n, const css_style_t *par) {
     u8 buf[384];
+    css_blend_base = s->backdrop;                                   /* translucent colours are composited over what is behind this box */
     for (u32 i = 0; i + 3 < n; i++) {
         if (css_lc(v[i]) == 'v' && css_lc(v[i + 1]) == 'a' && css_lc(v[i + 2]) == 'r' && v[i + 3] == '(') { n = css_expand(v, n, buf, sizeof(buf), 0); v = buf; break; }
     }
@@ -1239,15 +1883,17 @@ static inline void css_apply(css_style_t *s, u32 prop, const u8 *v, u32 n, const
             if (d >= 0) s->display = (u8)d;
         } break;
         case CP_COLOR: { u32 c; if (css_parse_color(v, n, &c)) css_set_color(&s->color, c, par ? par->color : 0); } break;
-        case CP_BACKGROUND_COLOR: { u32 c; if (css_parse_color(v, n, &c)) css_set_color(&s->bg, c, s->color); } break;
+        case CP_BACKGROUND_COLOR: { u32 c; if (css_parse_color(v, n, &c)) { s->bg = c; s->grad = 0; } } break;   /* currentcolor stays CSS_CURRENT until the whole rule set is applied: `color` may come later */
         case CP_BACKGROUND: {
-            u32 col = CSS_NOCOLOR; const u8 *p = v, *e = v + n;
+            u32 col = CSS_NOCOLOR; const u8 *p = v, *e = v + n; u32 g1, g2; u8 gd; int got_grad = 0;
             while (css_tok(&p, e, &ts, &tn)) {
                 u32 c;
-                if (css_parse_color(ts, tn, &c)) col = c;
+                if (tn > 16 && css_kw(ts, 16, "linear-gradient(") && css_gradient2(ts, tn, &g1, &g2, &gd)) { got_grad = 1; col = g1; }
+                else if (css_parse_color(ts, tn, &c)) col = c;
                 else if (tn > 8 && (css_kw(ts, 7, "linear-") || css_kw(ts, 7, "radial-") || css_kw(ts, 9, "repeating")) && css_gradient_color(ts, tn, &c)) col = c;
             }
-            css_set_color(&s->bg, col, s->color);
+            s->bg = col;                                           /* (currentcolor is resolved at the end, see "finishing touches") */
+            if (got_grad) { s->grad = gd; s->bg2 = g2; } else s->grad = 0;
         } break;
         case CP_FONT_SIZE: { int px = css_parse_fontsize(v, n, par ? par->fpx : CSS_BASE_FONT_PX); if (px >= 0) css_set_fpx(s, px); } break;
         case CP_FONT_WEIGHT: {
@@ -1318,7 +1964,43 @@ static inline void css_apply(css_style_t *s, u32 prop, const u8 *v, u32 n, const
                              KW("pre-line") ? WS_PRE_LINE : WS_NORMAL;
             break;
         case CP_VISIBILITY: s->visibility = (KW("hidden") || KW("collapse")) ? 1 : 0; break;
-        case CP_OPACITY: { int x; if (css_num(v, n, &x) && x <= 5) s->visibility = 1; } break;
+        case CP_OPACITY: {
+            int x; u32 c = css_num(v, n, &x);
+            if (c) {
+                if (c < n && v[c] == '%') x /= 100;
+                if (x < 0) x = 0;
+                if (x > 100) x = 100;
+                if (x <= 5) s->visibility = 1; else s->alpha = (u8)(x * 255 / 100);
+            }
+        } break;
+        case CP_BORDER_RADIUS: {
+            const u8 *p = v, *e = v + n; css_len_t l;
+            if (css_tok(&p, e, &ts, &tn) && css_parse_len(ts, tn, &l, s->fpx, 0) && !css_len_is_auto(l)) {
+                if (l.pct > 0) s->radius = l.pct >= 400 ? 255 : 8;
+                else s->radius = (u8)(l.px < 0 ? 0 : l.px > 254 ? 254 : l.px);
+            }
+        } break;
+        case CP_BOX_SHADOW: {
+            const u8 *p = v, *e = v + n; int nl = 0, xs[3] = {0, 0, 0}, inset = 0; u32 col = CSS_CURRENT;
+            if (KW("none")) { s->sh_color = CSS_NOCOLOR; break; }
+            while (css_tok(&p, e, &ts, &tn)) {
+                u32 c; css_len_t l;
+                if (tn == 1 && ts[0] == ',') break;                       /* only the first shadow is drawn */
+                if (css_kw(ts, tn, "inset")) inset = 1;
+                else if (css_parse_color(ts, tn, &c)) col = c;
+                else if (css_parse_len(ts, tn, &l, s->fpx, 0) && !css_len_is_auto(l) && !l.pct) { if (nl < 3) xs[nl] = l.px; nl++; }
+            }
+            if (inset || nl < 2) break;
+            s->sh_dx = (short)xs[0]; s->sh_dy = (short)xs[1]; s->sh_blur = (u8)(xs[2] < 0 ? 0 : xs[2] > 40 ? 40 : xs[2]);
+            s->sh_color = col;                                     /* resolved at the end, like the background */
+        } break;
+        case CP_INSET: {
+            const u8 *p = v, *e = v + n; css_len_t l[4]; int k = 0;
+            while (k < 4 && css_tok(&p, e, &ts, &tn)) { if (!css_parse_len(ts, tn, &l[k], s->fpx, 0)) return; k++; }
+            if (k == 0) return;
+            if (k == 1) l[1] = l[2] = l[3] = l[0]; else if (k == 2) { l[2] = l[0]; l[3] = l[1]; } else if (k == 3) l[3] = l[1];
+            for (int i = 0; i < 4; i++) s->off[i] = l[i];
+        } break;
         case CP_VERTICAL_ALIGN:
             s->valign = (KW("top") || KW("text-top")) ? VA_TOP : KW("middle") ? VA_MIDDLE : (KW("bottom") || KW("text-bottom")) ? VA_BOTTOM :
                         KW("sub") ? VA_SUB : KW("super") ? VA_SUPER : VA_BASELINE;
@@ -1441,7 +2123,89 @@ static inline void css_apply(css_style_t *s, u32 prop, const u8 *v, u32 n, const
             else if (KW("none")) s->gtc_len = 0;
             break;
         case CP_TOP: case CP_LEFT: case CP_RIGHT: case CP_BOTTOM: {
-            css_len_t l; if (css_parse_len(v, n, &l, s->fpx, 0) && !l.pct && l.px <= -300) s->pad8 |= 1;     /* parked off-screen */
+            css_len_t l;
+            if (css_parse_len(v, n, &l, s->fpx, 0)) {
+                if (!l.pct && l.px <= -300) s->pad8 |= 1;                     /* parked off-screen */
+                s->off[prop == CP_TOP ? 0 : prop == CP_RIGHT ? 1 : prop == CP_BOTTOM ? 2 : 3] = l;
+            }
+        } break;
+        case CP_CONTENT:
+            if (KW("none") || KW("normal")) { s->has_content = 0; break; }
+            { u32 off; if (css_intern(v, n, &off)) { s->content_off = off; s->content_len = (u16)(n > 60000 ? 60000 : n); s->has_content = 1; } }
+            break;
+        case CP_COUNTER_RESET: case CP_COUNTER_INCREMENT: {
+            u32 off = 0; u16 ln = 0;
+            if (!KW("none") && css_intern(v, n, &off)) ln = (u16)(n > 60000 ? 60000 : n);
+            if (prop == CP_COUNTER_RESET) { s->reset_off = off; s->reset_len = ln; } else { s->incr_off = off; s->incr_len = ln; }
+        } break;
+        case CP_Z_INDEX: {
+            int x; u32 c = css_num(v, n, &x);
+            if (KW("auto")) s->has_z = 0;
+            else if (c) { x /= 100; s->zindex = (short)(x > 30000 ? 30000 : x < -30000 ? -30000 : x); s->has_z = 1; }
+        } break;
+        case CP_TEXT_OVERFLOW: s->text_overflow = (n >= 8 && css_kw(v, 8, "ellipsis")) ? 1 : 0; break;
+        case CP_ASPECT_RATIO: {
+            const u8 *p = v, *e = v + n; int a = 0, b = 100, got = 0;
+            while (css_tok(&p, e, &ts, &tn)) {
+                int x;
+                if (tn == 1 && ts[0] == '/') continue;
+                if (css_num(ts, tn, &x) == tn && x > 0) { if (!got) { a = x; got = 1; } else b = x; }
+            }
+            s->aspect = (got && b > 0) ? (u16)((long)a * 256 / b > 60000 ? 60000 : (long)a * 256 / b) : 0;
+        } break;
+        case CP_TRANSFORM: {
+            s->has_tr = 0; s->tx = css_len_px(0); s->ty = css_len_px(0);
+            for (u32 i = 0; i + 9 < n; i++) {
+                if (i && v[i - 1] != ' ' && v[i - 1] != ')') continue;
+                if (!css_kw(v + i, 9, "translate")) continue;
+                u32 j = i + 9; u8 axis = 0;
+                if (j < n && (css_lc(v[j]) == 'x' || css_lc(v[j]) == 'y')) { axis = css_lc(v[j]); j++; }
+                else if (j + 1 < n && v[j] == '3' && css_lc(v[j + 1]) == 'd') j += 2;
+                if (j >= n || v[j] != '(') continue;
+                u32 e = j + 1; int d = 1; while (e < n && d) { if (v[e] == '(') d++; else if (v[e] == ')') d--; e++; }
+                const u8 *p = v + j + 1, *pe2 = v + e - 1; const u8 *a1; u32 n1; css_len_t l1, l2; int got2 = 0;
+                if (!css_tok(&p, pe2, &a1, &n1) || !css_parse_len(a1, n1, &l1, s->fpx, 0)) continue;
+                if (css_len_is_auto(l1)) l1 = css_len_px(0);
+                l2 = css_len_px(0);
+                if (css_tok(&p, pe2, &a1, &n1) && a1[0] == ',') { if (css_tok(&p, pe2, &a1, &n1) && css_parse_len(a1, n1, &l2, s->fpx, 0)) got2 = 1; }
+                (void)got2;
+                if (css_len_is_auto(l2)) l2 = css_len_px(0);
+                if (axis == 'x') s->tx = l1; else if (axis == 'y') s->ty = l1; else { s->tx = l1; s->ty = l2; }
+                s->has_tr = 1; i = e;
+            }
+        } break;
+        case CP_MARGIN_INLINE: case CP_MARGIN_BLOCK: case CP_PADDING_INLINE: case CP_PADDING_BLOCK: case CP_INSET_INLINE: case CP_INSET_BLOCK: {
+            const u8 *p = v, *e = v + n, *t1, *t2; u32 n1, n2;
+            if (!css_tok(&p, e, &t1, &n1)) break;
+            if (!css_tok(&p, e, &t2, &n2)) { t2 = t1; n2 = n1; }
+            u32 pa, pb;
+            switch (prop) {
+                case CP_MARGIN_INLINE: pa = CP_MARGIN_LEFT; pb = CP_MARGIN_RIGHT; break;
+                case CP_MARGIN_BLOCK: pa = CP_MARGIN_TOP; pb = CP_MARGIN_BOTTOM; break;
+                case CP_PADDING_INLINE: pa = CP_PADDING_LEFT; pb = CP_PADDING_RIGHT; break;
+                case CP_PADDING_BLOCK: pa = CP_PADDING_TOP; pb = CP_PADDING_BOTTOM; break;
+                case CP_INSET_INLINE: pa = CP_LEFT; pb = CP_RIGHT; break;
+                default: pa = CP_TOP; pb = CP_BOTTOM; break;
+            }
+            css_apply(s, pa, t1, n1, par); css_apply(s, pb, t2, n2, par);
+        } break;
+        case CP_MARGIN_INLINE_START: case CP_MARGIN_INLINE_END: case CP_MARGIN_BLOCK_START: case CP_MARGIN_BLOCK_END:
+        case CP_PADDING_INLINE_START: case CP_PADDING_INLINE_END: case CP_PADDING_BLOCK_START: case CP_PADDING_BLOCK_END:
+        case CP_INSET_INLINE_START: case CP_INSET_INLINE_END: case CP_INSET_BLOCK_START: case CP_INSET_BLOCK_END:
+        case CP_INLINE_SIZE: case CP_BLOCK_SIZE: case CP_MIN_INLINE_SIZE: case CP_MAX_INLINE_SIZE: case CP_MIN_BLOCK_SIZE: case CP_MAX_BLOCK_SIZE: {
+            /* logical properties on a left-to-right, horizontal-tb page are the physical ones under another name */
+            static const struct { u16 from, to; } alias[] = {
+                { CP_MARGIN_INLINE_START, CP_MARGIN_LEFT }, { CP_MARGIN_INLINE_END, CP_MARGIN_RIGHT }, { CP_MARGIN_BLOCK_START, CP_MARGIN_TOP }, { CP_MARGIN_BLOCK_END, CP_MARGIN_BOTTOM },
+                { CP_PADDING_INLINE_START, CP_PADDING_LEFT }, { CP_PADDING_INLINE_END, CP_PADDING_RIGHT }, { CP_PADDING_BLOCK_START, CP_PADDING_TOP }, { CP_PADDING_BLOCK_END, CP_PADDING_BOTTOM },
+                { CP_INSET_INLINE_START, CP_LEFT }, { CP_INSET_INLINE_END, CP_RIGHT }, { CP_INSET_BLOCK_START, CP_TOP }, { CP_INSET_BLOCK_END, CP_BOTTOM },
+                { CP_INLINE_SIZE, CP_WIDTH }, { CP_BLOCK_SIZE, CP_HEIGHT }, { CP_MIN_INLINE_SIZE, CP_MIN_WIDTH }, { CP_MAX_INLINE_SIZE, CP_MAX_WIDTH },
+                { CP_MIN_BLOCK_SIZE, CP_MIN_HEIGHT }, { CP_MAX_BLOCK_SIZE, CP_MAX_HEIGHT } };
+            for (u32 i = 0; i < sizeof(alias) / sizeof(alias[0]); i++) if (alias[i].from == prop) { css_apply(s, alias[i].to, v, n, par); break; }
+        } break;
+        case CP_BORDER_TOP_LEFT_RADIUS: case CP_BORDER_TOP_RIGHT_RADIUS: case CP_BORDER_BOTTOM_LEFT_RADIUS: case CP_BORDER_BOTTOM_RIGHT_RADIUS: {
+            /* one radius per box is all the painter has: the biggest corner wins (a "tab" with two round corners gets four) */
+            u8 old = s->radius; css_apply(s, CP_BORDER_RADIUS, v, n, par);
+            if (old != 255 && s->radius < old) s->radius = old;
         } break;
         case CP_CLIP: if (KW("rect(0,0,0,0)") || KW("rect(0 0 0 0)") || KW("rect(1px,1px,1px,1px)") || KW("rect(1px 1px 1px 1px)")) s->pad8 |= 2; break;
         case CP_CLIP_PATH: if (n > 5 && css_kw(v, 5, "inset")) s->pad8 |= 2; break;
@@ -1465,6 +2229,7 @@ static inline int css_attr_len(const u8 *v, u32 n, css_len_t *out) {
 static inline int css_zoom_px(int css_px) { int p = (css_px * CSS_ZOOM_NUM + CSS_ZOOM_DEN / 2) / CSS_ZOOM_DEN; return (css_px > 0 && p < 1) ? 1 : p; }
 
 static inline void css_hints(u32 node, css_style_t *s, const css_style_t *par) {
+    css_blend_base = s->backdrop;
     rd_node_t *n = &RD_NODES[node];
     u32 tag = n->tag;
     (void)par;
@@ -1576,32 +2341,45 @@ static inline void css_apply_inline(u32 node, css_style_t *s, const css_style_t 
 }
 
 #define CSS_MAX_MATCH 192
-static inline void css_collect(u16 head, u32 node, u16 *m, int *nm) {
+static inline void css_collect(u16 head, u32 node, u16 *m, int *nm, u8 pe) {
     for (u16 r = head; r != CSS_NIL; r = RD_CSS_RULES[r].next) {
         css_rule_t *rule = &RD_CSS_RULES[r];
+        if (rule->pe != pe) continue;                                /* ::before / ::after rules style the generated boxes, not the element */
         if (*nm >= CSS_MAX_MATCH) { css_overflowed = 1; return; }
         if (css_match_from(node, &RD_CSS_COMPS[rule->comp_first], (int)rule->ncomp - 1)) m[(*nm)++] = r;
     }
 }
 
-/* Computes the style of element `node` given its parent's computed style (NULL for the root). */
+/* Nodes the layout engine makes up for ::before / ::after carry one of these in rd_node_t.flags. They are real element nodes
+ * (so every layout path can treat them like any child) that are NOT linked into their owner's child chain: selectors, the
+ * JavaScript DOM and :empty never see them. Their parent link points at the owner. */
+#define DOMF_PE_BEFORE 0x0002
+#define DOMF_PE_AFTER  0x0004
+#define DOMF_PE_MASK   0x0006
+
+/* Computes the style of element `node` given its parent's computed style (NULL for the root).
+ * For a made-up ::before / ::after node, `par` is the OWNER's style and the rules are the ones whose selector ends in that pseudo-element. */
 static inline void css_compute(u32 node, const css_style_t *par, css_style_t *s) {
     rd_node_t *n = &RD_NODES[node];
+    u8 pe = (u8)((n->flags & DOMF_PE_MASK) >> 1);
+    u32 owner = pe ? n->parent : node;
+    if (pe) n = &RD_NODES[owner];
     css_style_inherit(s, par);
+    if (!pe && css_node_scope[node] != CSS_SCOPE_UNSET) s->vscope = css_node_scope[node];
 
     u16 m[CSS_MAX_MATCH]; int nm = 0;
-    css_collect(css_universal, node, m, &nm);
-    css_collect(css_by_tag[n->tag], node, m, &nm);
-    u32 len; const u8 *v = dom_attr(node, AT_CLASS, &len);
+    css_collect(css_universal, owner, m, &nm, pe);
+    css_collect(css_by_tag[n->tag], owner, m, &nm, pe);
+    u32 len; const u8 *v = dom_attr(owner, AT_CLASS, &len);
     if (v) {
         for (u32 i = 0; i < len; ) {
             while (i < len && css_is_ws(v[i])) i++;
             u32 st = i; while (i < len && !css_is_ws(v[i])) i++;
-            if (i > st) css_collect(css_by_cls[css_hash(v + st, i - st) & (CSS_BUCKET_N - 1)], node, m, &nm);
+            if (i > st) css_collect(css_by_cls[css_hash(v + st, i - st) & (CSS_BUCKET_N - 1)], owner, m, &nm, pe);
         }
     }
-    v = dom_attr(node, AT_ID, &len);
-    if (v) css_collect(css_by_id[css_hash(v, len) & (CSS_BUCKET_N - 1)], node, m, &nm);
+    v = dom_attr(owner, AT_ID, &len);
+    if (v) css_collect(css_by_id[css_hash(v, len) & (CSS_BUCKET_N - 1)], owner, m, &nm, pe);
 
     for (int i = 1; i < nm; i++) {                                  /* insertion sort: lowest priority first */
         u16 x = m[i]; int j = i - 1;
@@ -1609,26 +2387,62 @@ static inline void css_compute(u32 node, const css_style_t *par, css_style_t *s)
               (RD_CSS_RULES[m[j]].spec == RD_CSS_RULES[x].spec && RD_CSS_RULES[m[j]].order > RD_CSS_RULES[x].order))) { m[j + 1] = m[j]; j--; }
         m[j + 1] = x;
     }
+    /* per-element custom properties come first: every other declaration of this element may use them. Done once per element
+     * (the result is remembered in css_node_scope); later declarations of equal or higher priority sit later in the chain and win. */
+    if (!pe && css_node_scope[node] == CSS_SCOPE_UNSET) {
+        u16 sc = s->vscope;
+        for (int pass = 0; pass < 2; pass++) {
+            for (int i = 0; i < nm; i++) {
+                css_rule_t *r = &RD_CSS_RULES[m[i]];
+                for (u32 d = 0; d < r->ndecl; d++) {
+                    css_decl_t *dc = &RD_CSS_DECLS[r->decl_first + d];
+                    if (dc->prop != CSS_CUSTOM_PROP || dc->imp != pass) continue;
+                    u32 nameoff = dc->voff, dist = dc->vlen & 0xFFu;
+                    sc = css_scope_push(sc, css_hash(RD_POOL + nameoff, dc->pad), nameoff + dist, dc->vlen >> 8);
+                }
+            }
+            u32 il; const u8 *iv = dom_attr(node, AT_STYLE, &il);        /* style="--x: 1" */
+            if (iv) {
+                u32 p = (u32)(iv - RD_POOL), end = p + il, ns, nn, vs, vn; int imp;
+                while (css_next_decl(RD_POOL, &p, end, &ns, &nn, &vs, &vn, &imp))
+                    if (imp == pass && nn > 2 && RD_POOL[ns] == '-' && RD_POOL[ns + 1] == '-') sc = css_scope_push(sc, css_hash(RD_POOL + ns, nn), vs, vn);
+            }
+        }
+        css_node_scope[node] = sc; s->vscope = sc;
+    }
+    css_cur_scope = s->vscope;
+
     int hints_done = 0;                                             /* presentational attributes slot in between: UA < hints < author */
     for (int pass = 0; pass < 2; pass++) {
         for (int i = 0; i < nm; i++) {
             css_rule_t *r = &RD_CSS_RULES[m[i]];
-            if (pass == 0 && !hints_done && (r->spec >> 28) >= 1) { css_hints(node, s, par); hints_done = 1; }
+            if (pass == 0 && !hints_done && (r->spec >> 28) >= 1) { if (!pe) css_hints(node, s, par); hints_done = 1; }
             for (u32 d = 0; d < r->ndecl; d++) {
                 css_decl_t *dc = &RD_CSS_DECLS[r->decl_first + d];
-                if (dc->imp == pass) css_apply(s, dc->prop, RD_POOL + dc->voff, dc->vlen, par);
+                if (dc->imp == pass && dc->prop != CSS_CUSTOM_PROP) css_apply(s, dc->prop, RD_POOL + dc->voff, dc->vlen, par);
             }
         }
-        if (pass == 0 && !hints_done) { css_hints(node, s, par); hints_done = 1; }
-        css_apply_inline(node, s, par, pass);
+        if (pass == 0 && !hints_done) { if (!pe) css_hints(node, s, par); hints_done = 1; }
+        if (!pe) css_apply_inline(node, s, par, pass);
     }
 
+    css_blend_base = 0xFFFFFFu; css_cur_scope = 0;
     /* finishing touches */
     for (int i = 0; i < 4; i++) {
         if (s->bstyle[i] == BS_NONE) s->bw[i] = 0;
         if (s->bcolor[i] == CSS_CURRENT) s->bcolor[i] = s->color;
     }
     if (s->bg == CSS_CURRENT) s->bg = s->color;
+    if (s->sh_color == CSS_CURRENT) s->sh_color = s->color;
+    if (s->alpha < 255) {                                           /* opacity: fade this box's own colours towards what is behind it */
+        u32 bd = s->backdrop;
+        if (s->bg != CSS_NOCOLOR) s->bg = css_mix(s->bg, bd, s->alpha);
+        if (s->grad) s->bg2 = css_mix(s->bg2, bd, s->alpha);
+        s->color = css_mix(s->color, s->bg != CSS_NOCOLOR ? s->bg : bd, s->alpha);
+        for (int i = 0; i < 4; i++) if (s->bcolor[i] != CSS_NOCOLOR) s->bcolor[i] = css_mix(s->bcolor[i], bd, s->alpha);
+        if (s->sh_color != CSS_NOCOLOR) s->sh_color = css_mix(s->sh_color, bd, s->alpha);
+    }
+    if (s->bg != CSS_NOCOLOR) s->backdrop = s->bg;
     if (s->floating && (s->display == DISP_INLINE || s->display == DISP_BLOCK || s->display == DISP_LIST_ITEM)) s->display = DISP_INLINE_BLOCK;
     if ((s->pad8 & 3) && s->position != POS_STATIC) s->display = DISP_NONE;      /* sr-only / off-screen tricks */
     if (s->position == POS_ABSOLUTE || s->position == POS_FIXED) { if (s->display == DISP_INLINE) s->display = DISP_BLOCK; }

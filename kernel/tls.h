@@ -83,10 +83,17 @@ static inline int tls_suite_supported(u16 s) {
            s == TLS_SUITE_ECDHE_RSA_AES128_GCM_SHA256   || s == TLS_SUITE_ECDHE_RSA_AES256_GCM_SHA384;
 }
 static inline int tls_suite_is_ecdsa(u16 s)  { return s == TLS_SUITE_ECDHE_ECDSA_AES128_GCM_SHA256 || s == TLS_SUITE_ECDHE_ECDSA_AES256_GCM_SHA384; }
-static inline int tls_suite_is_sha384(u16 s) { return s == TLS_SUITE_ECDHE_ECDSA_AES256_GCM_SHA384 || s == TLS_SUITE_ECDHE_RSA_AES256_GCM_SHA384; }
+/* TLS 1.3 (RFC 8446) suites: the cipher is independent of the certificate type (the key exchange is always (EC)DHE and
+ * the server's CertificateVerify signs the transcript), so there are only two -- AES-128-GCM/SHA-256 and AES-256-GCM/SHA-384. */
+#define TLS13_SUITE_AES128_GCM_SHA256 0x1301
+#define TLS13_SUITE_AES256_GCM_SHA384 0x1302
+#define TLS_VERSION_1_3 0x0304
+static inline int tls_suite13_supported(u16 s) { return s == TLS13_SUITE_AES128_GCM_SHA256 || s == TLS13_SUITE_AES256_GCM_SHA384; }
+static inline int tls_suite_is_sha384(u16 s) { return s == TLS_SUITE_ECDHE_ECDSA_AES256_GCM_SHA384 || s == TLS_SUITE_ECDHE_RSA_AES256_GCM_SHA384 || s == TLS13_SUITE_AES256_GCM_SHA384; }
 static inline int tls_suite_key_len(u16 s)   { return tls_suite_is_sha384(s) ? 32 : 16; }   /* AES-256 vs AES-128 */
 
 /* Named groups (RFC 8422): the elliptic curves the ephemeral key exchange may run on. */
+#define TLS_COOKIE_MAX      255          /* the largest HRR cookie we keep; real servers send 30-100 bytes */
 #define TLS_GROUP_SECP256R1 0x0017
 #define TLS_GROUP_SECP384R1 0x0018
 #define TLS_GROUP_X25519    0x001D
@@ -202,6 +209,8 @@ typedef enum {
     TLS_FAIL_CERT_EXTENSION,             /* a certificate in the chain has a critical extension this
                                           * client does not understand, or a keyUsage / basicConstraints
                                           * combination that does not allow its role in the chain */
+    TLS_FAIL_NO_ALPN,                    /* QUIC: the server did not select the "h3" application protocol (RFC 9001 8.1) */
+    TLS_FAIL_QUIC_PARAMS,                /* QUIC: the server's transport parameters are missing, malformed or contradict what we saw on the wire */
 } tls_fail_reason_t;
 
 typedef struct {
@@ -261,6 +270,34 @@ typedef struct {
      * honest caveat on that. */
     u8 rng_state[32];   /* hash-based generator state -- see tls_rng_* */
     u32 rng_counter;
+
+    /* ---- TLS 1.3 ---- (is13 is set by ServerHello's supported_versions; everything below is unused on a 1.2 connection) */
+    u8 is13;
+    u8 hs13_stage;                 /* the next handshake message we expect: 0 EncryptedExtensions, 1 Certificate, 2 CertificateVerify, 3 Finished, 4 done */
+    u8 cert_req_ctx_len;           /* the server asked for a client certificate: we answer with an empty Certificate echoing this context */
+    u8 got_cert_req;
+    u8 cert_req_ctx[255];
+    u8 c_secret[48], s_secret[48]; /* the current client / server traffic secrets (handshake ones first, then application ones, then KeyUpdate's) */
+    u8 client_iv12[12], server_iv12[12];
+    u8 th_pre[48];                 /* transcript hash taken BEFORE the message being dispatched was folded in (CertificateVerify and Finished need it) */
+
+    /* HelloRetryRequest (RFC 8446 4.1.4). The first ClientHello offers P-256 and P-384 in supported_groups but sends only an x25519 share, so a
+     * server that prefers (or only has) one of those answers with an HRR naming the group it wants; the second ClientHello then carries that
+     * share (and the server's cookie, if it sent one). The transcript is restarted from a synthetic message_hash of the FIRST ClientHello. */
+    u8 sh_seen;                    /* a real ServerHello was accepted: a second one is a protocol error */
+    u8 hrr_done;                   /* an HRR was already answered: a second HRR is a protocol error */
+    u8 hrr_pending;                /* tls_parse_server_hello just parsed an HRR; the dispatcher answers it */
+    u16 sent_group;                /* the group of the key_share the LAST ClientHello carried */
+    u16 hrr_group, hrr_suite;      /* from the HRR */
+    u16 cookie_len;
+    u8 cookie[TLS_COOKIE_MAX];
+    u8 ch1_hash256[32], ch1_hash384[48];   /* Hash(ClientHello1) under both hashes (the suite is not known until the HRR names it) */
+
+    /* ---- QUIC mode (kernel/quic.h) ---- the handshake messages travel in CRYPTO frames instead of TLS records, the traffic secrets become
+     * packet-protection keys, and the ClientHello carries ALPN "h3" plus our QUIC transport parameters. Everything else -- the key schedule,
+     * the certificate chain, hostname and signature checks, Finished -- is the same code as for HTTPS. */
+    u8 quic;
+    u8 quic_tp_len; u8 quic_tp[120];       /* our transport parameters, built by quic.h before the ClientHello */
 } tls_conn_t;
 
 /* The one TLS connection lives on the heap (sys/boot.h boot_heap_init): 14 KB that no longer sit in .bss. `tls_conn` stays the name everything uses. */
@@ -270,6 +307,16 @@ static tls_conn_t *tls_conn_p;
 #define TLS_RX_RAW   ((u8 *)MW_TLS_RAW_ADDR)
 #define TLS_HS_BUF   ((u8 *)MW_TLS_HS_ADDR)
 #define TLS_APP_RECV ((u8 *)MW_TLS_APP_ADDR)
+
+/* What kernel/quic.h plugs in (all three are only ever called when tls_conn.quic is set): send() takes a complete handshake message and
+ * puts it into CRYPTO frames (hs_level 0 = Initial, 1 = Handshake); keys(1) says the handshake secrets are in c_secret / s_secret, keys(2)
+ * the 1-RTT ones; params() receives the server's transport parameters and returns 0 to refuse them. */
+typedef struct {
+    void (*send)(int hs_level, const u8 *msg, u32 len);
+    void (*keys)(int which);
+    int  (*params)(const u8 *p, u32 n);
+} tls_quic_hooks_t;
+static tls_quic_hooks_t tls_quic_hooks;
 
 /* ---- the random generator: SHA-256 over a hidden state, plus cycle-counter jitter ----
  * The original was xorshift128, whose state can be recovered from a few outputs. That was
@@ -410,8 +457,26 @@ static inline int tls_write_record(u8 content_type, const u8 *plaintext, u32 len
      * advanced for a record that never left the building desynchronizes
      * the whole connection (every later record would fail its GCM tag
      * on the server). All or nothing. */
-    if (5 + len + (tls_conn.write_cipher_active ? 8 + 16 : 0) > tcp_send_space()) return 0;
+    if (5 + len + (tls_conn.write_cipher_active ? (tls_conn.is13 ? 1 + 16 : 8 + 16) : 0) > tcp_send_space()) return 0;
 
+    if (tls_conn.write_cipher_active && tls_conn.is13) {
+        /* TLS 1.3 AEAD record (RFC 8446 5.2): the real content type rides INSIDE the encrypted payload, the outer type is always
+         * application_data, nonce = static IV xor the 64-bit sequence number, and the additional data is the 5-byte record header. */
+        u8 nonce[12];
+        for (int i = 0; i < 12; i++) nonce[i] = tls_conn.client_iv12[i];
+        for (int i = 0; i < 8; i++) nonce[4 + i] ^= (u8)(tls_conn.client_seq >> (56 - i * 8));
+        u32 inner = len + 1, plen = inner + 16;
+        u8 aad[5] = { TLS_CONTENT_APPLICATION_DATA, 3, 3, (u8)(plen >> 8), (u8)(plen & 0xFF) };
+        u8 *ct = record + 5;
+        for (u32 i = 0; i < len; i++) ct[i] = plaintext[i];
+        ct[len] = content_type;
+        u8 tag[16];
+        gcm_encrypt(&tls_conn.client_write_aes, nonce, aad, 5, ct, inner, tag);
+        for (int i = 0; i < 16; i++) ct[inner + i] = tag[i];
+        tls_conn.client_seq++;
+        for (int i = 0; i < 5; i++) record[i] = aad[i];
+        return tcp_send_data(record, (u16)(5 + plen));
+    }
     if (tls_conn.write_cipher_active) {
         u8 nonce[12];
         for (int i = 0; i < 4; i++) nonce[i] = tls_conn.client_write_iv[i];
@@ -464,6 +529,7 @@ static inline int tls_send_handshake(u8 msg_type, const u8 *body, u32 body_len) 
     for (u32 i = 0; i < body_len; i++) msg[4 + i] = body[i];
 
     tls_transcript_update(msg, 4 + body_len);
+    if (tls_conn.quic) { tls_quic_hooks.send(tls_conn.write_cipher_active ? 1 : 0, msg, 4 + body_len); return 1; }
     return tls_write_record(TLS_CONTENT_HANDSHAKE, msg, 4 + body_len);
 }
 
@@ -475,22 +541,36 @@ static inline int tls_send_handshake(u8 msg_type, const u8 *body, u32 body_len) 
  * exchange we're about to demand; signature_algorithms so it knows
  * rsa_pkcs1_sha256 is an acceptable way to sign ServerKeyExchange). */
 static inline void tls_send_client_hello(void) {
-    tls_rng_bytes(tls_conn.client_random, 32);
-
     u32 host_len = 0;
     while (tls_conn.hostname[host_len]) host_len++;
 
-    u8 body[512];
+    if (!tls_conn.hrr_done) {
+        tls_rng_bytes(tls_conn.client_random, 32);
+        /* The ephemeral x25519 key for TLS 1.3's key_share. (A TLS 1.2 server picks its own curve afterwards and the 1.2 path
+         * generates its keypair again, so this one is only used when the server answers with 1.3.) */
+        tls_rng_bytes(tls_conn.my_private, 32);
+        x25519_derive_public(tls_conn.my_public, tls_conn.my_private);
+        tls_conn.my_public_len = 32;
+        tls_conn.sent_group = TLS_GROUP_X25519;
+    }
+    /* else: the ClientHello that answers a HelloRetryRequest. RFC 8446 4.1.2: it is the first one with only the key_share replaced
+     * (and the cookie added), so client_random stays and the key pair for the group the server asked for was made by the HRR handler. */
+
+    u8 body[768];
     u32 pos = 0;
     body[pos++] = (u8)(TLS_VERSION_1_2 >> 8);
     body[pos++] = (u8)(TLS_VERSION_1_2 & 0xFF);
     for (int i = 0; i < 32; i++) body[pos++] = tls_conn.client_random[i];
     body[pos++] = 0; /* session_id length: 0, no resumption offered */
 
-    body[pos++] = 0x00; body[pos++] = 0x08; /* cipher_suites length: 8 bytes = 4 suites */
-    static const u16 offered[4] = { TLS_SUITE_ECDHE_ECDSA_AES128_GCM_SHA256, TLS_SUITE_ECDHE_RSA_AES128_GCM_SHA256,
+    /* cipher_suites: 12 bytes = 6 suites: the two TLS 1.3 ones first, then the four 1.2 ECDHE ones. QUIC (RFC 9001 5) is TLS 1.3 only, and
+     * packet protection here is AES-128-GCM, so a QUIC ClientHello offers TLS_AES_128_GCM_SHA256 alone. */
+    static const u16 offered[6] = { TLS13_SUITE_AES128_GCM_SHA256, TLS13_SUITE_AES256_GCM_SHA384,
+                                    TLS_SUITE_ECDHE_ECDSA_AES128_GCM_SHA256, TLS_SUITE_ECDHE_RSA_AES128_GCM_SHA256,
                                     TLS_SUITE_ECDHE_ECDSA_AES256_GCM_SHA384, TLS_SUITE_ECDHE_RSA_AES256_GCM_SHA384 };
-    for (int k = 0; k < 4; k++) { body[pos++] = (u8)(offered[k] >> 8); body[pos++] = (u8)(offered[k] & 0xFF); }
+    int n_offered = tls_conn.quic ? 1 : 6;
+    body[pos++] = 0x00; body[pos++] = (u8)(2 * n_offered);
+    for (int k = 0; k < n_offered; k++) { body[pos++] = (u8)(offered[k] >> 8); body[pos++] = (u8)(offered[k] & 0xFF); }
 
     body[pos++] = 0x01; body[pos++] = 0x00; /* compression_methods: 1 method, null (0) */
 
@@ -531,7 +611,7 @@ static inline void tls_send_client_hello(void) {
      * concept the way NIST curves do), but servers/middleboxes from the
      * ECDHE-over-NIST-curves era sometimes still expect this extension
      * to be present at all, so it's included for compatibility. */
-    {
+    if (!tls_conn.quic) {
         body[pos++] = 0x00; body[pos++] = 0x0B;
         body[pos++] = 0x00; body[pos++] = 0x02;
         body[pos++] = 0x01; body[pos++] = 0x00; /* list len=1, format=uncompressed */
@@ -539,13 +619,60 @@ static inline void tls_send_client_hello(void) {
     /* signature_algorithms: extension_type=13 -- rsa_pkcs1_sha256 (0x0401) only */
     {
         body[pos++] = 0x00; body[pos++] = 0x0D;          /* signature_algorithms: what we can VERIFY */
-        body[pos++] = 0x00; body[pos++] = 0x0C;          /* ext body len */
-        body[pos++] = 0x00; body[pos++] = 0x0A;          /* list len: 5 pairs of (hash, signature) */
+        body[pos++] = 0x00; body[pos++] = 0x12;          /* ext body len */
+        body[pos++] = 0x00; body[pos++] = 0x10;          /* list len: 8 pairs */
         body[pos++] = 0x04; body[pos++] = 0x03;          /* ecdsa_secp256r1_sha256 */
         body[pos++] = 0x05; body[pos++] = 0x03;          /* ecdsa_secp384r1_sha384 */
-        body[pos++] = 0x04; body[pos++] = 0x01;          /* rsa_pkcs1_sha256 */
+        body[pos++] = 0x08; body[pos++] = 0x04;          /* rsa_pss_rsae_sha256 (TLS 1.3 has no PKCS#1 v1.5 for handshake signatures) */
+        body[pos++] = 0x08; body[pos++] = 0x05;          /* rsa_pss_rsae_sha384 */
+        body[pos++] = 0x08; body[pos++] = 0x06;          /* rsa_pss_rsae_sha512 */
+        body[pos++] = 0x04; body[pos++] = 0x01;          /* rsa_pkcs1_sha256 (certificates, and TLS 1.2 key exchange signatures) */
         body[pos++] = 0x05; body[pos++] = 0x01;          /* rsa_pkcs1_sha384 */
         body[pos++] = 0x06; body[pos++] = 0x01;          /* rsa_pkcs1_sha512 */
+    }
+    /* supported_versions (43): TLS 1.3 preferred, 1.2 accepted */
+    if (tls_conn.quic) {
+        body[pos++] = 0x00; body[pos++] = 0x2B;
+        body[pos++] = 0x00; body[pos++] = 0x03;
+        body[pos++] = 0x02;                              /* QUIC: TLS 1.3 and nothing else */
+        body[pos++] = 0x03; body[pos++] = 0x04;
+    } else {
+        body[pos++] = 0x00; body[pos++] = 0x2B;
+        body[pos++] = 0x00; body[pos++] = 0x05;
+        body[pos++] = 0x04;                              /* list length in bytes */
+        body[pos++] = 0x03; body[pos++] = 0x04;          /* TLS 1.3 */
+        body[pos++] = 0x03; body[pos++] = 0x03;          /* TLS 1.2 */
+    }
+    /* key_share (51): one share -- x25519 in the first ClientHello, the group the server asked for in the one after a HelloRetryRequest */
+    {
+        u32 sl = tls_conn.my_public_len;
+        body[pos++] = 0x00; body[pos++] = 0x33;
+        body[pos++] = (u8)((6 + sl) >> 8); body[pos++] = (u8)(6 + sl);   /* 2 + 2 + 2 + key length */
+        body[pos++] = (u8)((4 + sl) >> 8); body[pos++] = (u8)(4 + sl);   /* client_shares length */
+        body[pos++] = (u8)(tls_conn.sent_group >> 8); body[pos++] = (u8)tls_conn.sent_group;
+        body[pos++] = (u8)(sl >> 8); body[pos++] = (u8)sl;
+        for (u32 i = 0; i < sl; i++) body[pos++] = tls_conn.my_public[i];
+    }
+    /* cookie (44): echoed back exactly as the server sent it in its HelloRetryRequest */
+    if (tls_conn.cookie_len) {
+        u32 cl = tls_conn.cookie_len;
+        body[pos++] = 0x00; body[pos++] = 0x2C;
+        body[pos++] = (u8)((2 + cl) >> 8); body[pos++] = (u8)(2 + cl);
+        body[pos++] = (u8)(cl >> 8); body[pos++] = (u8)cl;
+        for (u32 i = 0; i < cl; i++) body[pos++] = tls_conn.cookie[i];
+    }
+
+    if (tls_conn.quic) {
+        /* application_layer_protocol_negotiation (16): "h3" (RFC 9114 3.1) */
+        body[pos++] = 0x00; body[pos++] = 0x10;
+        body[pos++] = 0x00; body[pos++] = 0x05;
+        body[pos++] = 0x00; body[pos++] = 0x03;
+        body[pos++] = 0x02; body[pos++] = 'h'; body[pos++] = '3';
+        /* quic_transport_parameters (57 = 0x39), RFC 9001 8.2 */
+        u32 tl = tls_conn.quic_tp_len;
+        body[pos++] = 0x00; body[pos++] = 0x39;
+        body[pos++] = (u8)(tl >> 8); body[pos++] = (u8)tl;
+        for (u32 i = 0; i < tl; i++) body[pos++] = tls_conn.quic_tp[i];
     }
 
     u32 ext_total_len = pos - ext_start;
@@ -553,6 +680,11 @@ static inline void tls_send_client_hello(void) {
     body[ext_len_pos+1] = (u8)(ext_total_len & 0xFF);
 
     tls_send_handshake(TLS_HS_CLIENT_HELLO, body, pos);
+    if (!tls_conn.hrr_done) {
+        /* Hash(ClientHello1) under both hashes, kept in case an HRR comes: the transcript is then restarted from it (4.4.1) */
+        sha256_ctx_t a = tls_conn.transcript; sha256_final(&a, tls_conn.ch1_hash256);
+        sha512_ctx_t b = tls_conn.transcript384; sha384_final(&b, tls_conn.ch1_hash384);
+    }
 }
 
 /* Parses ServerHello's body (already stripped of its 4-byte handshake
@@ -566,20 +698,21 @@ static inline void tls_send_client_hello(void) {
 static inline int tls_parse_server_hello(const u8 *body, u32 len) {
     if (len < 2 + 32 + 1) return 0;
 
-    /* Version: this client offers TLS 1.2 (and only 1.2) in its ClientHello, so that is the only
-     * answer a conforming server may give. A TLS 1.3 server that negotiated down has to say 1.2 here;
-     * anything else (an old 1.0/1.1, or a 1.3 hello we cannot parse) used to be logged and ignored and
-     * the handshake carried on under parameters we never agreed to. */
+    /* legacy_version is 0x0303 for both TLS 1.2 and TLS 1.3 (1.3 says so in the supported_versions extension instead);
+     * anything below that is an old protocol we never offered. */
     u16 version = (u16)((body[0] << 8) | body[1]);
     if (version != TLS_VERSION_1_2) {
         serial_puts("[TLS] server chose protocol version 0x");
         serial_put_hex16(version);
-        serial_puts(", we offered only TLS 1.2\n");
+        serial_puts(", we offered only TLS 1.3 and 1.2\n");
         tls_conn.fail_reason = TLS_FAIL_PROTOCOL_VERSION;
         return 0;
     }
     u32 pos = 2;
-    for (int i = 0; i < 32; i++) tls_conn.server_random[i] = body[pos + i];
+    static const u8 hrr_random[32] = { 0xCF,0x21,0xAD,0x74,0xE5,0x9A,0x61,0x11,0xBE,0x1D,0x8C,0x02,0x1E,0x65,0xB8,0x91,
+                                       0xC2,0xA2,0x11,0x16,0x7A,0xBB,0x8C,0x5E,0x07,0x9E,0x09,0xE2,0xC8,0xA8,0x33,0x9C };
+    u8 is_hrr = 1;
+    for (int i = 0; i < 32; i++) { tls_conn.server_random[i] = body[pos + i]; if (body[pos + i] != hrr_random[i]) is_hrr = 0; }
     pos += 32;
     u8 session_id_len = body[pos++];
     if (session_id_len > 32) { tls_conn.fail_reason = TLS_FAIL_UNEXPECTED_MESSAGE; return 0; }   /* the spec's own cap */
@@ -589,8 +722,90 @@ static inline int tls_parse_server_hello(const u8 *body, u32 len) {
     pos += 2;
     u8 compression = body[pos++];
 
-    /* The suite must be one of the four WE offered (tls_suite_supported() is exactly that set: see the
-     * `offered` table in tls_send_client_hello()). */
+    /* Extensions: the framing must be exactly right (a 2-byte total, then {type, 2-byte length, body} entries that end
+     * precisely at the end of the message). Two of them matter to us: supported_versions (43) says the server chose TLS 1.3,
+     * and key_share (51) carries its x25519 public key. */
+    u16 sel_version = 0, ks_group = 0; u32 ks_len = 0; const u8 *ks = 0;
+    u16 hrr_ks = 0; const u8 *ck = 0; u32 ck_len = 0; int ck_bad = 0;     /* HelloRetryRequest-only extension forms */
+    if (pos < len) {
+        if (pos + 2 > len) { tls_conn.fail_reason = TLS_FAIL_UNEXPECTED_MESSAGE; return 0; }
+        u32 ext_total = ((u32)body[pos] << 8) | body[pos + 1];
+        pos += 2;
+        if (pos + ext_total != len) { tls_conn.fail_reason = TLS_FAIL_UNEXPECTED_MESSAGE; return 0; }
+        while (pos < len) {
+            if (pos + 4 > len) { tls_conn.fail_reason = TLS_FAIL_UNEXPECTED_MESSAGE; return 0; }
+            u32 etype = ((u32)body[pos] << 8) | body[pos + 1];
+            u32 elen = ((u32)body[pos + 2] << 8) | body[pos + 3];
+            pos += 4;
+            if (pos + elen > len) { tls_conn.fail_reason = TLS_FAIL_UNEXPECTED_MESSAGE; return 0; }
+            if (etype == 43 && elen == 2) sel_version = (u16)((body[pos] << 8) | body[pos + 1]);
+            else if (etype == 51 && elen == 2) hrr_ks = (u16)((body[pos] << 8) | body[pos + 1]);          /* HRR: just the selected group */
+            else if (etype == 44) { if (elen >= 2 && 2 + (((u32)body[pos] << 8) | body[pos + 1]) == elen) { ck_len = elen - 2; ck = body + pos + 2; } else ck_bad = 1; }
+            else if (etype == 51 && elen >= 4) { ks_group = (u16)((body[pos] << 8) | body[pos + 1]); ks_len = ((u32)body[pos + 2] << 8) | body[pos + 3]; ks = body + pos + 4; if (4 + ks_len > elen) ks = 0; }
+            pos += elen;
+        }
+    }
+
+    if (sel_version == TLS_VERSION_1_3) {
+        if (is_hrr) {
+            /* HelloRetryRequest (RFC 8446 4.1.4): the server wants another group than the x25519 share we sent (it lists P-256 / P-384 as
+             * acceptable because we offered them), and maybe wants a cookie echoed. Validate it here; the dispatcher then restarts the
+             * transcript and sends the second ClientHello (tls13_answer_hrr). One HRR per connection, and never after a real ServerHello. */
+            if (tls_conn.hrr_done || tls_conn.sh_seen || ck_bad) { tls_conn.fail_reason = TLS_FAIL_UNEXPECTED_MESSAGE; return 0; }
+            if (!tls_suite13_supported(cipher_suite) || (tls_conn.quic && cipher_suite != TLS13_SUITE_AES128_GCM_SHA256)) { tls_conn.fail_reason = TLS_FAIL_UNSUPPORTED_CIPHER_SUITE; return 0; }
+            if (session_id_len != 0 || compression != 0) { tls_conn.fail_reason = TLS_FAIL_UNEXPECTED_MESSAGE; return 0; }
+            if (!hrr_ks && !ck) { tls_conn.fail_reason = TLS_FAIL_UNEXPECTED_MESSAGE; return 0; }                 /* an HRR that changes nothing is illegal_parameter */
+            if (ck_len > TLS_COOKIE_MAX) { tls_conn.fail_reason = TLS_FAIL_BUFFER_OVERFLOW; return 0; }
+            if (hrr_ks) {
+                if (hrr_ks != TLS_GROUP_X25519 && hrr_ks != TLS_GROUP_SECP256R1 && hrr_ks != TLS_GROUP_SECP384R1) { tls_conn.fail_reason = TLS_FAIL_UNSUPPORTED_CURVE; return 0; }   /* a group we never offered */
+                if (hrr_ks == tls_conn.sent_group) { tls_conn.fail_reason = TLS_FAIL_UNEXPECTED_MESSAGE; return 0; }   /* it already has that share */
+            }
+            tls_conn.hrr_suite = cipher_suite;
+            tls_conn.hrr_group = hrr_ks ? hrr_ks : tls_conn.sent_group;
+            tls_conn.cookie_len = (u16)ck_len;
+            for (u32 i = 0; i < ck_len; i++) tls_conn.cookie[i] = ck[i];
+            tls_conn.hrr_pending = 1;
+            return 1;
+        }
+        if (tls_conn.sh_seen) { tls_conn.fail_reason = TLS_FAIL_UNEXPECTED_MESSAGE; return 0; }
+        if (tls_conn.quic && cipher_suite != TLS13_SUITE_AES128_GCM_SHA256) { tls_conn.fail_reason = TLS_FAIL_UNSUPPORTED_CIPHER_SUITE; return 0; }   /* QUIC: the one suite we offered */
+        if (!tls_suite13_supported(cipher_suite)) {
+            serial_puts("[TLS] server picked unsupported TLS 1.3 cipher suite 0x"); serial_put_hex16(cipher_suite); serial_putc('\n');
+            tls_conn.fail_reason = TLS_FAIL_UNSUPPORTED_CIPHER_SUITE;
+            return 0;
+        }
+        if (tls_conn.hrr_done && cipher_suite != tls_conn.hrr_suite) { tls_conn.fail_reason = TLS_FAIL_UNEXPECTED_MESSAGE; return 0; }   /* the suite must not change after an HRR */
+        if (session_id_len != 0 || compression != 0) { tls_conn.fail_reason = TLS_FAIL_UNEXPECTED_MESSAGE; return 0; }   /* we sent an empty session id and null compression */
+        /* the share must be for exactly the group the LAST ClientHello carried, and have that group's size */
+        u32 want_len = ks_group == TLS_GROUP_X25519 ? 32u : ks_group == TLS_GROUP_SECP256R1 ? 65u : ks_group == TLS_GROUP_SECP384R1 ? 97u : 0u;
+        if (ks_group != tls_conn.sent_group || !want_len || !ks || ks_len != want_len) { tls_conn.fail_reason = TLS_FAIL_UNSUPPORTED_CURVE; return 0; }
+        for (u32 i = 0; i < ks_len; i++) tls_conn.peer_public[i] = ks[i];
+        tls_conn.peer_public_len = ks_len;
+        tls_conn.kx_curve = ks_group;
+        tls_conn.cipher_suite = cipher_suite;
+        tls_conn.is13 = 1;
+        tls_conn.sh_seen = 1;
+        return 1;
+    }
+    if (tls_conn.quic) { tls_conn.fail_reason = TLS_FAIL_PROTOCOL_VERSION; return 0; }     /* QUIC requires TLS 1.3 (RFC 9001 4.2): a 1.2 ServerHello is an error */
+    if (sel_version != 0) {                                  /* supported_versions naming anything but 1.3 */
+        tls_conn.fail_reason = TLS_FAIL_PROTOCOL_VERSION;
+        return 0;
+    }
+
+    /* Downgrade protection (RFC 8446 4.1.3): a server that supports TLS 1.3 but answers a client that offered it with 1.2 (or lower) must put
+     * "DOWNGRD" + 0x01 (or 0x00) in the last 8 bytes of server_random. Seeing that means someone in the path stripped our 1.3 offer. */
+    {
+        static const u8 dg[7] = { 'D','O','W','N','G','R','D' };
+        int hit = 1;
+        for (int i = 0; i < 7; i++) if (tls_conn.server_random[24 + i] != dg[i]) { hit = 0; break; }
+        if (hit && (tls_conn.server_random[31] == 0x00 || tls_conn.server_random[31] == 0x01)) {
+            serial_puts("[TLS] ServerHello carries the TLS downgrade sentinel: refusing\n");
+            tls_conn.fail_reason = TLS_FAIL_PROTOCOL_VERSION;
+            return 0;
+        }
+    }
+    /* TLS 1.2: the suite must be one of the four WE offered. */
     if (!tls_suite_supported(cipher_suite)) {
         serial_puts("[TLS] server picked unsupported cipher suite 0x");
         serial_put_hex16(cipher_suite);
@@ -603,25 +818,8 @@ static inline int tls_parse_server_hello(const u8 *body, u32 len) {
     /* We offered null compression only; a server that picks anything else is selecting something we
      * cannot decode (and compression under TLS is a known attack surface -- CRIME). */
     if (compression != 0) { tls_conn.fail_reason = TLS_FAIL_UNEXPECTED_MESSAGE; return 0; }
-
-    /* Extensions, if any: not interpreted (this client offers no extension whose answer it must act on),
-     * but the framing must be exactly right -- a 2-byte total, then {type, 2-byte length, body}
-     * entries that end precisely at the end of the message. A truncated or overlong block means the
-     * message is not what it claims to be. */
-    if (pos < len) {
-        if (pos + 2 > len) { tls_conn.fail_reason = TLS_FAIL_UNEXPECTED_MESSAGE; return 0; }
-        u32 ext_total = ((u32)body[pos] << 8) | body[pos + 1];
-        pos += 2;
-        if (pos + ext_total != len) { tls_conn.fail_reason = TLS_FAIL_UNEXPECTED_MESSAGE; return 0; }
-        while (pos < len) {
-            if (pos + 4 > len) { tls_conn.fail_reason = TLS_FAIL_UNEXPECTED_MESSAGE; return 0; }
-            u32 elen = ((u32)body[pos + 2] << 8) | body[pos + 3];
-            pos += 4;
-            if (pos + elen > len) { tls_conn.fail_reason = TLS_FAIL_UNEXPECTED_MESSAGE; return 0; }
-            pos += elen;
-        }
-    }
     tls_conn.cipher_suite = cipher_suite;
+    tls_conn.sh_seen = 1;
     return 1;
 }
 
@@ -702,6 +900,40 @@ static inline int tls_anchored_by(const x509_cert_t *cert, const u8 *der, u32 de
     return x509_issuer_matches_subject(cert, &root) && x509_verify_signed_by(cert, &root);
 }
 
+/* Does the compact anchor table (trusted_roots.h) hold an anchor that vouches for `cert`? An anchor matches when its subject
+ * Name is byte for byte cert's issuer AND its key verifies cert's signature. Only the entries whose name matches ever get a
+ * key loaded, so the 100-odd others cost a length compare each -- far cheaper than the old parse-every-root-per-handshake. */
+static inline int tls_anchored_by_blob(const x509_cert_t *cert, const u8 *blob, u32 blob_len) {
+    u32 i = 0;
+    while (i + 3 <= blob_len) {
+        u32 nl = ((u32)blob[i] << 8) | blob[i + 1]; i += 2;
+        const u8 *name = blob + i; i += nl;
+        if (i >= blob_len) return 0;
+        u8 kind = blob[i++];
+        const u8 *key = blob + i; u32 klen;
+        if (kind == 1) { if (i + 2 > blob_len) return 0; klen = 2 + (((u32)key[0] << 8) | key[1]) + 4; }
+        else klen = (kind == 2) ? 65u : 97u;
+        if (i + klen > blob_len) return 0;
+        i += klen;
+        if (nl != cert->issuer_len) continue;
+        u32 k = 0; while (k < nl && name[k] == cert->issuer[k]) k++;
+        if (k != nl) continue;
+        x509_cert_t root;                                        /* only the key fields are read by x509_verify_signed_by() */
+        root.pubkey_valid = 0; root.ec_group = 0; root.ec_point_len = 0; root.pubkey_exponent = 0;
+        if (kind == 1) {
+            u32 ml = ((u32)key[0] << 8) | key[1];
+            bn_from_bytes_be(&root.pubkey_modulus, key + 2, ml);
+            root.pubkey_exponent = ((u32)key[2 + ml] << 24) | ((u32)key[3 + ml] << 16) | ((u32)key[4 + ml] << 8) | key[5 + ml];
+            root.pubkey_valid = 1;
+        } else {
+            root.ec_group = (kind == 2) ? 23 : 24; root.ec_point_len = klen;
+            for (u32 j = 0; j < klen; j++) root.ec_point[j] = key[j];
+        }
+        if (x509_verify_signed_by(cert, &root)) return 1;
+    }
+    return 0;
+}
+
 /* Walks tls_conn.chain[] (as parsed by tls_parse_certificate_message())
  * and checks: each certificate's issuer matches the next one's subject,
  * each certificate's signature verifies against the next one's public
@@ -770,9 +1002,7 @@ static inline int tls_verify_certificate_chain(u64 now_packed) {
     }
 
     x509_cert_t *last = &tls_conn.chain[tls_conn.chain_len - 1];
-    for (int r = 0; r < TRUSTED_ROOT_COUNT; r++) {
-        if (tls_anchored_by(last, trusted_roots[r], trusted_root_lens[r])) return 1;
-    }
+    if (tls_anchored_by_blob(last, trusted_roots_blob, trusted_roots_blob_len)) return 1;
 #ifdef MW_TLS_TEST_ROOTS
     /* TEST BUILDS ONLY (compiled in with -DMW_TLS_TEST_ROOTS=\"file.h\",
      * never in a committed build): extra trust anchors for a throwaway
@@ -838,7 +1068,11 @@ static inline int tls_parse_server_key_exchange(const u8 *body, u32 len) {
     int hash_id = (hash_byte == 4) ? PKCS1_HASH_SHA256 : (hash_byte == 5) ? PKCS1_HASH_SHA384
                 : (hash_byte == 6) ? PKCS1_HASH_SHA512 : PKCS1_HASH_NONE;
     int is_ecdsa_sig = (sig_byte == 3);
-    if (hash_id == PKCS1_HASH_NONE || (sig_byte != 1 && sig_byte != 3)) {
+    int is_pss = 0;
+    if (hash_byte == 8 && sig_byte >= 4 && sig_byte <= 6) {            /* rsa_pss_rsae_sha256/384/512 (0x0804-0x0806): TLS 1.2 servers that saw it offered may choose it */
+        is_pss = 1; hash_id = sig_byte == 4 ? PKCS1_HASH_SHA256 : sig_byte == 5 ? PKCS1_HASH_SHA384 : PKCS1_HASH_SHA512;
+    }
+    if (hash_id == PKCS1_HASH_NONE || (sig_byte != 1 && sig_byte != 3 && !is_pss)) {
         serial_puts("[TLS] server signed with unsupported algorithm 0x");
         serial_put_hex16((u16)((hash_byte << 8) | sig_byte));
         serial_putc('\n');
@@ -871,7 +1105,8 @@ static inline int tls_parse_server_key_exchange(const u8 *body, u32 len) {
         }
     } else {
         if (!leaf->pubkey_valid ||
-            !pkcs1_verify(hash_id, signed_data, sd_pos, body + sig_start, sig_len, &leaf->pubkey_modulus, leaf->pubkey_exponent)) {
+            !(is_pss ? pkcs1_pss_verify(hash_id, signed_data, sd_pos, body + sig_start, sig_len, &leaf->pubkey_modulus, leaf->pubkey_exponent)
+                     : pkcs1_verify(hash_id, signed_data, sd_pos, body + sig_start, sig_len, &leaf->pubkey_modulus, leaf->pubkey_exponent))) {
             tls_conn.fail_reason = TLS_FAIL_SKE_SIGNATURE;
             return 0;
         }
@@ -1015,6 +1250,322 @@ static inline int tls_decrypt_record(u8 content_type, u8 *payload, u32 payload_l
     return 1;
 }
 
+/* ============================================================
+ * TLS 1.3 (RFC 8446). Chosen by the server through ServerHello's supported_versions; the TLS 1.2 code above stays as it was.
+ *
+ * Differences that matter here: the handshake after ServerHello is encrypted (EncryptedExtensions, Certificate,
+ * CertificateVerify, Finished all travel inside AEAD records), keys come from the HKDF key schedule instead of the 1.2 PRF,
+ * the server proves possession of its certificate key by signing the transcript (CertificateVerify) rather than the key
+ * exchange parameters, and Finished is an HMAC over the transcript. Only the 1.3 pieces a client needs are here: x25519
+ * key share, the two AES-GCM suites, no PSK / resumption / 0-RTT, no client certificates (an empty Certificate is sent if asked).
+ * ============================================================ */
+static inline u32 tls13_hl(void) { return tls_suite_is_sha384(tls_conn.cipher_suite) ? 48u : 32u; }
+
+/* HKDF-Expand-Label (RFC 8446 7.1), single output block: every length asked for (key 16/32, iv 12, secrets and finished keys
+ * 32/48) is at most one hash output, so HKDF-Expand is just HMAC(secret, info || 0x01). */
+static inline void tls13_expand_label(u8 *out, u32 olen, const u8 *secret, const char *label, const u8 *ctx, u32 clen) {
+    u8 info[2 + 1 + 6 + 16 + 1 + 48 + 1];
+    u32 p = 0, ll = 0;
+    while (label[ll]) ll++;
+    info[p++] = (u8)(olen >> 8); info[p++] = (u8)olen;
+    info[p++] = (u8)(6 + ll);
+    info[p++] = 't'; info[p++] = 'l'; info[p++] = 's'; info[p++] = '1'; info[p++] = '3'; info[p++] = ' ';
+    for (u32 i = 0; i < ll; i++) info[p++] = (u8)label[i];
+    info[p++] = (u8)clen;
+    for (u32 i = 0; i < clen; i++) info[p++] = ctx[i];
+    info[p++] = 0x01;
+    u8 full[64];
+    tls_hmac(full, secret, tls13_hl(), info, p);
+    for (u32 i = 0; i < olen; i++) out[i] = full[i];
+}
+
+/* the running transcript hash as of now (a snapshot: the live context keeps absorbing later messages) */
+static inline void tls13_transcript_hash(u8 *out) {
+    if (tls_suite_is_sha384(tls_conn.cipher_suite)) { sha512_ctx_t snap = tls_conn.transcript384; sha384_final(&snap, out); }
+    else { sha256_ctx_t snap = tls_conn.transcript; sha256_final(&snap, out); }
+}
+
+static inline void tls13_install_traffic_keys(const u8 *secret, int server_side) {
+    u32 klen = (u32)tls_suite_key_len(tls_conn.cipher_suite);
+    u8 key[32];
+    tls13_expand_label(key, klen, secret, "key", (const u8 *)"", 0);
+    if (server_side) { aes_set_key(&tls_conn.server_write_aes, key, (int)klen); tls13_expand_label(tls_conn.server_iv12, 12, secret, "iv", (const u8 *)"", 0); tls_conn.server_seq = 0; }
+    else { aes_set_key(&tls_conn.client_write_aes, key, (int)klen); tls13_expand_label(tls_conn.client_iv12, 12, secret, "iv", (const u8 *)"", 0); tls_conn.client_seq = 0; }
+}
+
+/* A validated HelloRetryRequest (tls_parse_server_hello set hrr_group / hrr_suite / the cookie): restart the transcript the way RFC 8446 4.4.1
+ * says -- message_hash(ClientHello1) replaces ClientHello1, followed by the HRR itself -- make the key pair for the group the server asked for
+ * (nothing to do if it only wanted a cookie), and send the second ClientHello. `body` points just past the HRR's 4-byte handshake header. */
+static inline void tls13_answer_hrr(const u8 *body, u32 body_len) {
+    tls_conn.hrr_pending = 0;
+    sha256_init(&tls_conn.transcript);
+    sha384_init(&tls_conn.transcript384);
+    static const u8 mh256[4] = { 254, 0, 0, 32 }, mh384[4] = { 254, 0, 0, 48 };
+    sha256_update(&tls_conn.transcript, mh256, 4);    sha256_update(&tls_conn.transcript, tls_conn.ch1_hash256, 32);
+    sha512_update(&tls_conn.transcript384, mh384, 4); sha512_update(&tls_conn.transcript384, tls_conn.ch1_hash384, 48);
+    tls_transcript_update(body - 4, body_len + 4);
+
+    if (tls_conn.hrr_group != tls_conn.sent_group) {
+        if (tls_conn.hrr_group == TLS_GROUP_X25519) {
+            tls_rng_bytes(tls_conn.my_private, 32);
+            x25519_derive_public(tls_conn.my_public, tls_conn.my_private);
+            tls_conn.my_public_len = 32;
+        } else {
+            ecc_curve_t *ec = ecc_curve_by_group(tls_conn.hrr_group);
+            u8 rnd[48];
+            if (!ec) { tls_conn.fail_reason = TLS_FAIL_UNSUPPORTED_CURVE; tls_conn.state = TLS_FAILED; return; }
+            tls_rng_bytes(rnd, (u32)ec->bytes);
+            if (!ecdh_keygen(ec, rnd, tls_conn.my_private, tls_conn.my_public)) { tls_conn.fail_reason = TLS_FAIL_UNSUPPORTED_CURVE; tls_conn.state = TLS_FAILED; return; }
+            tls_conn.my_public_len = (u32)(1 + 2 * ec->bytes);
+        }
+        tls_conn.sent_group = tls_conn.hrr_group;
+    }
+    tls_conn.hrr_done = 1;
+    tls_send_client_hello();
+}
+
+/* ServerHello (1.3) seen and parsed: run the key schedule up to the handshake traffic secrets and start decrypting. The
+ * transcript already holds ClientHello..ServerHello (the caller folds each message in before dispatching it). */
+static inline int tls13_on_server_hello(void) {
+    u32 hl = tls13_hl();
+    u8 zeros[48], empty_hash[48], early[48], derived[48], ecdhe[48], hs[48], th[48];
+    u32 el;
+    for (int i = 0; i < 48; i++) zeros[i] = 0;
+    if (tls_conn.kx_curve == TLS_GROUP_X25519) {
+        x25519_scalarmult(ecdhe, tls_conn.my_private, tls_conn.peer_public);
+        el = 32;
+        u8 any = 0; for (int i = 0; i < 32; i++) any |= ecdhe[i];
+        if (!any) { tls_conn.fail_reason = TLS_FAIL_UNSUPPORTED_CURVE; return 0; }      /* a low-order point: the shared secret would be all zero */
+    } else {
+        /* P-256 / P-384 (a server that answered our ClientHello with a HelloRetryRequest for one of them). The TLS 1.3 shared secret is the
+         * X coordinate at full field width, which is what ecdh_shared() returns; it also refuses a point that is not on the curve. */
+        ecc_curve_t *ec = ecc_curve_by_group(tls_conn.kx_curve);
+        if (!ec || !ecdh_shared(ec, tls_conn.my_private, tls_conn.peer_public, tls_conn.peer_public_len, ecdhe)) { tls_conn.fail_reason = TLS_FAIL_UNSUPPORTED_CURVE; return 0; }
+        el = (u32)ec->bytes;
+    }
+    if (hl == 48) sha384((const u8 *)"", 0, empty_hash); else sha256((const u8 *)"", 0, empty_hash);
+    tls_hmac(early, (const u8 *)"", 0, zeros, hl);                                      /* HKDF-Extract(salt = 0, IKM = 0^hl) */
+    tls13_expand_label(derived, hl, early, "derived", empty_hash, hl);
+    tls_hmac(hs, derived, hl, ecdhe, el);                                               /* handshake secret */
+    tls13_transcript_hash(th);
+    tls13_expand_label(tls_conn.c_secret, hl, hs, "c hs traffic", th, hl);
+    tls13_expand_label(tls_conn.s_secret, hl, hs, "s hs traffic", th, hl);
+    tls13_expand_label(derived, hl, hs, "derived", empty_hash, hl);
+    tls_hmac(tls_conn.master_secret, derived, hl, zeros, hl);                           /* master secret (stored in the 1.2 field) */
+    tls13_install_traffic_keys(tls_conn.s_secret, 1);
+    tls_conn.read_cipher_active = 1;
+    tls_conn.hs13_stage = 0;
+    if (tls_conn.quic) tls_quic_hooks.keys(1);                  /* QUIC: c_secret / s_secret are now the packet protection secrets of the Handshake space */
+    return 1;
+}
+
+/* Certificate (1.3): request_context, then a list of { cert_data, extensions }. Same destination as the 1.2 parser. */
+static inline int tls13_parse_certificate(const u8 *body, u32 len) {
+    if (len < 4) return 0;
+    u32 ctx = body[0];
+    u32 pos = 1 + ctx;
+    if (pos + 3 > len) return 0;
+    u32 total = ((u32)body[pos] << 16) | ((u32)body[pos + 1] << 8) | body[pos + 2];
+    pos += 3;
+    if (pos + total != len) return 0;
+    int count = 0;
+    while (pos < len) {
+        if (pos + 3 > len) return 0;
+        u32 cl = ((u32)body[pos] << 16) | ((u32)body[pos + 1] << 8) | body[pos + 2];
+        pos += 3;
+        if (pos + cl + 2 > len) return 0;
+        if (count >= TLS_CHAIN_MAX) { tls_conn.fail_reason = TLS_FAIL_BUFFER_OVERFLOW; return 0; }
+        if (!x509_parse(body + pos, cl, &tls_conn.chain[count])) { tls_conn.fail_reason = TLS_FAIL_CERT_PARSE; return 0; }
+        count++;
+        pos += cl;
+        u32 el = ((u32)body[pos] << 8) | body[pos + 1];                                  /* per-certificate extensions (OCSP staple, SCTs): not used */
+        pos += 2;
+        if (pos + el > len) return 0;
+        pos += el;
+    }
+    tls_conn.chain_len = count;
+    return count > 0;
+}
+
+/* CertificateVerify: the signature over 64 spaces || "TLS 1.3, server CertificateVerify" || 0x00 || transcript hash (up to but
+ * not including this message), made with the leaf certificate's key. PKCS#1 v1.5 is not allowed here -- RSA must be PSS. */
+static inline int tls13_verify_certificate_verify(const u8 *body, u32 len) {
+    if (len < 4) return 0;
+    u16 alg = (u16)((body[0] << 8) | body[1]);
+    u32 sl = ((u32)body[2] << 8) | body[3];
+    if (4 + sl != len) return 0;
+    const u8 *sig = body + 4;
+    static const char ctxs[] = "TLS 1.3, server CertificateVerify";
+    u8 signed_data[64 + 33 + 1 + 48];
+    u32 sd = 0, hl = tls13_hl();
+    for (int i = 0; i < 64; i++) signed_data[sd++] = 0x20;
+    for (u32 i = 0; i < 33; i++) signed_data[sd++] = (u8)ctxs[i];
+    signed_data[sd++] = 0;
+    for (u32 i = 0; i < hl; i++) signed_data[sd++] = tls_conn.th_pre[i];
+    x509_cert_t *leaf = &tls_conn.chain[0];
+    if (alg == 0x0403 || alg == 0x0503) {
+        ecc_curve_t *curve = ecc_curve_by_group(leaf->ec_group);
+        int want_group = alg == 0x0403 ? TLS_GROUP_SECP256R1 : TLS_GROUP_SECP384R1;
+        u8 digest[64];
+        u32 dl = pkcs1_hash(alg == 0x0403 ? PKCS1_HASH_SHA256 : PKCS1_HASH_SHA384, signed_data, sd, digest);
+        return curve && leaf->ec_group == want_group && leaf->ec_point_len && dl &&
+               ecdsa_verify_der(curve, leaf->ec_point, leaf->ec_point_len, digest, dl, sig, sl);
+    }
+    if (alg == 0x0804 || alg == 0x0805 || alg == 0x0806) {
+        int h = alg == 0x0804 ? PKCS1_HASH_SHA256 : alg == 0x0805 ? PKCS1_HASH_SHA384 : PKCS1_HASH_SHA512;
+        return leaf->pubkey_valid && pkcs1_pss_verify(h, signed_data, sd, sig, sl, &leaf->pubkey_modulus, leaf->pubkey_exponent);
+    }
+    serial_puts("[TLS] server CertificateVerify uses unsupported signature scheme 0x"); serial_put_hex16(alg); serial_putc('\n');
+    return 0;
+}
+
+/* The application traffic secrets and the Finished exchange. Called once the server's Finished has verified; the transcript
+ * now ends with it, which is exactly the hash both the client Finished and the application secrets are computed over. */
+static inline void tls13_finish_handshake(void) {
+    u32 hl = tls13_hl();
+    u8 th[48], derived_unused[48]; (void)derived_unused;
+    tls13_transcript_hash(th);
+    u8 c_ap[48], s_ap[48];
+    tls13_expand_label(c_ap, hl, tls_conn.master_secret, "c ap traffic", th, hl);
+    tls13_expand_label(s_ap, hl, tls_conn.master_secret, "s ap traffic", th, hl);
+
+    /* client flight, under the client handshake keys: [empty Certificate if one was requested], then Finished */
+    tls13_install_traffic_keys(tls_conn.c_secret, 0);
+    tls_conn.write_cipher_active = 1;
+    if (tls_conn.got_cert_req) {
+        u8 cert[1 + 255 + 3]; u32 cp = 0;
+        cert[cp++] = tls_conn.cert_req_ctx_len;
+        for (u32 i = 0; i < tls_conn.cert_req_ctx_len; i++) cert[cp++] = tls_conn.cert_req_ctx[i];
+        cert[cp++] = 0; cert[cp++] = 0; cert[cp++] = 0;                                  /* certificate_list: empty */
+        tls_send_handshake(TLS_HS_CERTIFICATE, cert, cp);
+    }
+    u8 fkey[48], verify[48];
+    tls13_transcript_hash(th);                                                           /* (includes the Certificate we may just have sent) */
+    tls13_expand_label(fkey, hl, tls_conn.c_secret, "finished", (const u8 *)"", 0);
+    tls_hmac(verify, fkey, hl, th, hl);
+    tls_send_handshake(TLS_HS_FINISHED, verify, hl);
+
+    for (u32 i = 0; i < hl; i++) { tls_conn.c_secret[i] = c_ap[i]; tls_conn.s_secret[i] = s_ap[i]; }
+    tls13_install_traffic_keys(tls_conn.c_secret, 0);
+    tls13_install_traffic_keys(tls_conn.s_secret, 1);
+    tls_conn.state = TLS_ESTABLISHED;
+    if (tls_conn.quic) tls_quic_hooks.keys(2);                  /* QUIC: c_secret / s_secret are the 1-RTT secrets */
+}
+
+/* EncryptedExtensions of a QUIC connection (RFC 9001 8): the server MUST select exactly the ALPN protocol "h3" (we offered nothing else) and
+ * MUST send quic_transport_parameters; quic.h validates those. Early data is refused. */
+static inline int tls13_quic_parse_ee(const u8 *b, u32 len) {
+    if (len < 2) return 0;
+    u32 tot = ((u32)b[0] << 8) | b[1];
+    if (2 + tot != len) return 0;
+    u32 p = 2; int alpn = 0, tp = 0;
+    while (p < len) {
+        if (p + 4 > len) return 0;
+        u32 et = ((u32)b[p] << 8) | b[p + 1], el = ((u32)b[p + 2] << 8) | b[p + 3];
+        p += 4;
+        if (p + el > len) return 0;
+        if (et == 16) {                                               /* ALPN: a list with exactly one entry, "h3" */
+            if (alpn || el != 5 || b[p] != 0 || b[p + 1] != 3 || b[p + 2] != 2 || b[p + 3] != 'h' || b[p + 4] != '3') { tls_conn.fail_reason = TLS_FAIL_NO_ALPN; return 0; }
+            alpn = 1;
+        } else if (et == 0x39) {
+            if (tp) return 0;
+            tp = 1;
+            if (!tls_quic_hooks.params(b + p, el)) { tls_conn.fail_reason = TLS_FAIL_QUIC_PARAMS; return 0; }
+        } else if (et == 42) return 0;                                /* early_data: we never asked */
+        p += el;
+    }
+    if (!alpn) { tls_conn.fail_reason = TLS_FAIL_NO_ALPN; return 0; }
+    if (!tp)   { tls_conn.fail_reason = TLS_FAIL_QUIC_PARAMS; return 0; }
+    return 1;
+}
+
+/* One handshake message of a 1.3 connection (after ServerHello). th_pre = transcript hash before this message. */
+static inline void tls13_dispatch(u8 msg_type, const u8 *body, u32 body_len, u64 now_packed) {
+    if (tls_conn.state == TLS_ESTABLISHED) {                        /* post-handshake */
+        if (msg_type == 24 && tls_conn.quic) { tls_conn.fail_reason = TLS_FAIL_UNEXPECTED_MESSAGE; tls_conn.state = TLS_FAILED; return; }   /* QUIC does its own key update (RFC 9001 6): TLS's is forbidden */
+        if (msg_type == 24) {                                       /* KeyUpdate (RFC 8446 4.6.3) */
+            if (body_len != 1 || body[0] > 1) { tls_conn.fail_reason = TLS_FAIL_UNEXPECTED_MESSAGE; tls_conn.state = TLS_FAILED; return; }   /* request_update is 0 or 1 */
+            u32 hl = tls13_hl();
+            /* The server rekeyed its own direction: the NEXT record it sends is under the new keys. */
+            tls13_expand_label(tls_conn.s_secret, hl, tls_conn.s_secret, "traffic upd", (const u8 *)"", 0);
+            tls13_install_traffic_keys(tls_conn.s_secret, 1);
+            if (body[0] == 1) {
+                /* It asked us to rekey as well. The answer (update_not_requested) goes out under the OLD client keys; only if it really
+                 * went out do we switch. (Switching after a send that was refused -- the TCP queue full -- would leave the server still
+                 * reading with the old keys: every later record would fail its tag.) It is built by hand, not through tls_send_handshake(),
+                 * because post-handshake messages are not part of the transcript. */
+                static const u8 ku[5] = { 24, 0, 0, 1, 0 };
+                if (tls_write_record(TLS_CONTENT_HANDSHAKE, ku, 5)) {
+                    tls13_expand_label(tls_conn.c_secret, hl, tls_conn.c_secret, "traffic upd", (const u8 *)"", 0);
+                    tls13_install_traffic_keys(tls_conn.c_secret, 0);
+                }
+            }
+        }                                                           /* NewSessionTicket (4) and anything else: ignored, we never resume */
+        return;
+    }
+    switch (tls_conn.hs13_stage) {
+        case 0:
+            if (msg_type != 8) break;                               /* EncryptedExtensions: nothing in it changes what we do (over TCP) */
+            if (tls_conn.quic && !tls13_quic_parse_ee(body, body_len)) { if (!tls_conn.fail_reason) tls_conn.fail_reason = TLS_FAIL_UNEXPECTED_MESSAGE; tls_conn.state = TLS_FAILED; return; }
+            tls_conn.hs13_stage = 1; return;
+        case 1:
+            if (msg_type == 13) {                                   /* CertificateRequest: remember the context, answer with an empty Certificate later */
+                if (body_len < 1 || body[0] > body_len - 1) break;
+                tls_conn.got_cert_req = 1; tls_conn.cert_req_ctx_len = body[0];
+                for (u32 i = 0; i < body[0]; i++) tls_conn.cert_req_ctx[i] = body[1 + i];
+                return;
+            }
+            if (msg_type != 11) break;
+            if (!tls13_parse_certificate(body, body_len)) { if (!tls_conn.fail_reason) tls_conn.fail_reason = TLS_FAIL_CERT_PARSE; tls_conn.state = TLS_FAILED; return; }
+            if (!tls_verify_certificate_chain(now_packed)) { tls_conn.state = TLS_FAILED; return; }
+            tls_conn.hs13_stage = 2; return;
+        case 2:
+            if (msg_type != 15) break;
+            if (!tls13_verify_certificate_verify(body, body_len)) { tls_conn.fail_reason = TLS_FAIL_SKE_SIGNATURE; tls_conn.state = TLS_FAILED; return; }
+            tls_conn.hs13_stage = 3; return;
+        case 3: {
+            if (msg_type != TLS_HS_FINISHED) break;
+            u32 hl = tls13_hl();
+            u8 fkey[48], expect[48];
+            tls13_expand_label(fkey, hl, tls_conn.s_secret, "finished", (const u8 *)"", 0);
+            tls_hmac(expect, fkey, hl, tls_conn.th_pre, hl);
+            u8 diff = (u8)(body_len != hl);
+            for (u32 i = 0; i < hl && i < body_len; i++) diff |= (u8)(expect[i] ^ body[i]);
+            if (diff) { tls_conn.fail_reason = TLS_FAIL_SERVER_FINISHED; tls_conn.state = TLS_FAILED; return; }
+            tls_conn.hs13_stage = 4;
+            tls13_finish_handshake();
+            return;
+        }
+        default: break;
+    }
+    tls_conn.fail_reason = TLS_FAIL_UNEXPECTED_MESSAGE;
+    tls_conn.state = TLS_FAILED;
+}
+
+/* Decrypts one TLS 1.3 record in place. `rec` points at the 5-byte header; on success plain and plain_len describe the inner
+ * plaintext (padding stripped) and *inner_type is the real content type. */
+static inline int tls13_decrypt_record(u8 *rec, u32 payload_len, u8 **plain, u32 *plain_len, u8 *inner_type) {
+    if (payload_len < 16 + 1) { tls_conn.fail_reason = TLS_FAIL_UNEXPECTED_MESSAGE; return 0; }
+    u32 ct_len = payload_len - 16;
+    u8 nonce[12];
+    for (int i = 0; i < 12; i++) nonce[i] = tls_conn.server_iv12[i];
+    for (int i = 0; i < 8; i++) nonce[4 + i] ^= (u8)(tls_conn.server_seq >> (56 - i * 8));
+    u8 *ct = rec + 5;
+    if (!gcm_decrypt(&tls_conn.server_write_aes, nonce, rec, 5, ct, ct_len, ct + ct_len)) {
+        serial_puts("[TLS] 1.3 record failed authentication: seq="); serial_put_dec((u32)tls_conn.server_seq); serial_putc('\n');
+        tls_conn.fail_reason = TLS_FAIL_DECRYPT;
+        return 0;
+    }
+    tls_conn.server_seq++;
+    u32 n = ct_len;
+    while (n > 0 && ct[n - 1] == 0) n--;                           /* strip the zero padding; the last non-zero byte is the content type */
+    if (n == 0) { tls_conn.fail_reason = TLS_FAIL_UNEXPECTED_MESSAGE; return 0; }
+    if (n - 1 > TLS_MAX_RECORD_PLAINTEXT) { tls_conn.fail_reason = TLS_FAIL_BAD_RECORD; return 0; }   /* record_overflow: a TLS 1.3 record carries at most 2^14 bytes of content */
+    *inner_type = ct[n - 1];
+    *plain = ct; *plain_len = n - 1;
+    return 1;
+}
+
 /* Dispatches exactly one complete handshake message (already reassembled
  * in TLS_HS_BUF) according to the current state. Advances
  * tls_conn.state on success; sets TLS_FAILED + a reason on anything
@@ -1030,10 +1581,16 @@ static inline int tls_decrypt_record(u8 content_type, u8 *payload, u32 payload_l
  * whatever ServerKeyExchange the server sent for a certificate we're
  * about to reject anyway. */
 static inline void tls_dispatch_handshake_message(u8 msg_type, const u8 *body, u32 body_len, u64 now_packed) {
+    /* Once the ServerHello chose 1.3 EVERY later message belongs to the 1.3 state machine -- including a second ServerHello, which it rejects
+     * (this used to fall through to the 1.2 path and re-run the ServerHello handler in the middle of a 1.3 handshake). */
+    if (tls_conn.is13) { tls13_dispatch(msg_type, body, body_len, now_packed); return; }
     switch (tls_conn.state) {
         case TLS_CLIENT_HELLO_SENT:
             if (msg_type == TLS_HS_SERVER_HELLO) {
+                if (tls_conn.sh_seen) { tls_conn.fail_reason = TLS_FAIL_UNEXPECTED_MESSAGE; tls_conn.state = TLS_FAILED; return; }   /* a second ServerHello (1.2) */
                 if (!tls_parse_server_hello(body, body_len)) { tls_conn.state = TLS_FAILED; return; }
+                if (tls_conn.hrr_pending) { tls13_answer_hrr(body, body_len); return; }
+                if (tls_conn.is13 && !tls13_on_server_hello()) { tls_conn.state = TLS_FAILED; return; }
             } else if (msg_type == TLS_HS_CERTIFICATE) {
                 if (!tls_parse_certificate_message(body, body_len)) { tls_conn.state = TLS_FAILED; return; }
                 if (!tls_verify_certificate_chain(now_packed)) { tls_conn.state = TLS_FAILED; return; }
@@ -1136,6 +1693,7 @@ static inline void tls_process_handshake_buffer(u64 now_packed) {
          * "everything except this" hash instead of a self-referential
          * one that could never match. */
         int is_server_finished = (tls_conn.state == TLS_CLIENT_FINISHED_SENT && msg_type == TLS_HS_FINISHED);
+        if (tls_conn.is13 && (msg_type == 15 || msg_type == TLS_HS_FINISHED) && tls_conn.state != TLS_ESTABLISHED) tls13_transcript_hash(tls_conn.th_pre);   /* the hash BEFORE this message */
 
         if (!is_server_finished) {
             tls_transcript_update(TLS_HS_BUF, total);
@@ -1197,12 +1755,28 @@ static inline void tls_process_raw_buffer(u64 now_packed) {
         u8 *payload = TLS_RX_RAW + 5;
         u8 *plain = payload;
         u32 plain_len = rec_len;
+        u8 eff_type = content_type;                      /* the real content type: for a TLS 1.3 protected record it is read from inside */
+        int dec_done = 0;
+
+        if (tls_conn.is13 && tls_conn.read_cipher_active && content_type == TLS_CONTENT_APPLICATION_DATA) {
+            if (!tls13_decrypt_record(TLS_RX_RAW, rec_len, &plain, &plain_len, &eff_type)) { tls_conn.state = TLS_FAILED; return; }
+            dec_done = 1;
+            if (eff_type == TLS_CONTENT_APPLICATION_DATA && tls_conn.app_recv_len + plain_len > TLS_APP_RECV_BUF_SIZE) {
+                /* (the pre-check above judged the ciphertext; the plaintext is never bigger, so this cannot happen) */
+                plain_len = TLS_APP_RECV_BUF_SIZE - tls_conn.app_recv_len;
+            }
+        }
 
         if (content_type == TLS_CONTENT_CHANGE_CIPHER_SPEC) {
-            tls_conn.read_cipher_active = 1;
-            tls_conn.server_seq = 0;
-        } else if (content_type == TLS_CONTENT_ALERT) {
-            if (tls_conn.read_cipher_active) {
+            /* In TLS 1.2 a CCS switches the read cipher on -- but only once a ServerHello has chosen 1.2. TLS 1.3 servers send one for middlebox
+             * compatibility, after the ServerHello AND right after a HelloRetryRequest; there it means nothing, and treating it as 1.2's
+             * would switch on a cipher with no keys and make the next (plaintext) ServerHello "fail authentication". */
+            if (!tls_conn.is13 && tls_conn.sh_seen) {
+                tls_conn.read_cipher_active = 1;
+                tls_conn.server_seq = 0;
+            }
+        } else if (eff_type == TLS_CONTENT_ALERT) {
+            if (tls_conn.read_cipher_active && !dec_done) {
                 if (!tls_decrypt_record(content_type, payload, rec_len, &plain, &plain_len)) {
                     tls_conn.state = TLS_FAILED;
                     return;
@@ -1218,14 +1792,16 @@ static inline void tls_process_raw_buffer(u64 now_packed) {
                  * security, 80 = internal_error, 112 = unrecognized_name
                  * (SNI). Before this, a fatal alert was filed as a bland
                  * "unexpected message" and the code was thrown away. */
-                if (plain[0] == 1 && plain[1] == 0) tls_conn.peer_close_notify = 1;
+                if ((plain[0] == 1 || tls_conn.is13) && plain[1] == 0) tls_conn.peer_close_notify = 1;
                 serial_puts("[TLS] peer alert: level=");
                 serial_put_dec(plain[0]);
                 serial_puts(" desc=");
                 serial_put_dec(plain[1]);
                 serial_putc('\n');
             }
-            if (plain_len >= 2 && plain[0] == 2 /* fatal */) {
+            /* RFC 8446 6: in TLS 1.3 the level byte means nothing -- every alert except close_notify (0) and user_canceled (90) is fatal.
+             * (TLS 1.2 keeps the level: a warning-level alert is not fatal there.) */
+            if (plain_len >= 2 && (plain[0] == 2 /* fatal */ || (tls_conn.is13 && plain[1] != 0 && plain[1] != 90))) {
                 tls_conn.fail_reason = TLS_FAIL_PEER_ALERT;
                 tls_conn.state = TLS_FAILED;
                 return;
@@ -1233,14 +1809,14 @@ static inline void tls_process_raw_buffer(u64 now_packed) {
             /* a warning-level alert (most commonly close_notify) --
              * noted, not fatal; the peer closing their write side is
              * handled the same way TCP's own FIN is, elsewhere */
-        } else if (content_type == TLS_CONTENT_HANDSHAKE || content_type == TLS_CONTENT_APPLICATION_DATA) {
-            if (tls_conn.read_cipher_active) {
+        } else if (eff_type == TLS_CONTENT_HANDSHAKE || eff_type == TLS_CONTENT_APPLICATION_DATA) {
+            if (tls_conn.read_cipher_active && !dec_done) {
                 if (!tls_decrypt_record(content_type, payload, rec_len, &plain, &plain_len)) {
                     tls_conn.state = TLS_FAILED;
                     return;
                 }
             }
-            if (content_type == TLS_CONTENT_HANDSHAKE) {
+            if (eff_type == TLS_CONTENT_HANDSHAKE) {
                 if (tls_conn.hs_buf_len + plain_len > TLS_HS_BUF_SIZE) {
                     tls_conn.fail_reason = TLS_FAIL_BUFFER_OVERFLOW;
                     tls_conn.state = TLS_FAILED;
@@ -1280,7 +1856,8 @@ static inline void tls_process_raw_buffer(u64 now_packed) {
  * strong), and kicks off the underlying TCP connection. Call tls_poll()
  * every main-loop iteration afterward to actually drive the handshake
  * forward; nothing here blocks. */
-static inline void tls_connect(u32 ip, u16 port, const char *hostname, const u8 entropy_seed[16]) {
+/* Resets every per-connection field of tls_conn for a new handshake (shared by the TCP and the QUIC entry points). */
+static inline void tls_conn_reset(const char *hostname, const u8 entropy_seed[16]) {
     tls_conn.state = TLS_WAIT_TCP;
     tls_conn.fail_reason = TLS_FAIL_NONE;
     tls_conn.chain_len = 0;
@@ -1294,6 +1871,17 @@ static inline void tls_connect(u32 ip, u16 port, const char *hostname, const u8 
     tls_conn.alert_level = 0;
     tls_conn.alert_desc = 0;
     tls_conn.peer_close_notify = 0;
+    tls_conn.is13 = 0;
+    tls_conn.hs13_stage = 0;
+    tls_conn.got_cert_req = 0;
+    tls_conn.cert_req_ctx_len = 0;
+    tls_conn.sh_seen = 0;
+    tls_conn.hrr_done = 0;
+    tls_conn.hrr_pending = 0;
+    tls_conn.sent_group = 0;
+    tls_conn.cookie_len = 0;
+    tls_conn.quic = 0;
+    tls_conn.quic_tp_len = 0;
 
     u32 i = 0;
     for (; hostname[i] && i < sizeof(tls_conn.hostname) - 1; i++) tls_conn.hostname[i] = hostname[i];
@@ -1305,7 +1893,19 @@ static inline void tls_connect(u32 ip, u16 port, const char *hostname, const u8 
     tls_conn.cipher_suite = 0;
     tls_conn.kx_curve = 0;
 
+}
+
+static inline void tls_connect(u32 ip, u16 port, const char *hostname, const u8 entropy_seed[16]) {
+    tls_conn_reset(hostname, entropy_seed);
     tcp_connect(ip, port);
+}
+
+/* QUIC: start the handshake without TCP. quic.h calls tls_conn_reset(), fills quic_tp, then this -- the ClientHello goes out through
+ * tls_quic_hooks.send() and every later message arrives through tls_process_handshake_buffer(). */
+static inline void tls_quic_begin(void) {
+    tls_conn.quic = 1;
+    tls_conn.state = TLS_CLIENT_HELLO_SENT;
+    tls_send_client_hello();
 }
 
 /* Advances the connection: checks on the underlying TCP handshake if

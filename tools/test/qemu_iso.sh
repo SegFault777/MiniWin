@@ -38,6 +38,7 @@ PY
 # ---- 1. the ISO alone ----
 run live "-cdrom build/os-image.iso -boot d" "wait 22" "shot $B/live.ppm"
 grep -aq "\[LIVE\] running from RAM" $B/serial_live.log && ok "the kernel runs from the RAM copy of the disc" || bad "no '[LIVE] running from RAM' in the serial log"
+grep -aq "\[BOOT\] Korean font loaded from the font pack and verified" $B/serial_live.log && ok "a live boot has its Korean font (the font pack is read AFTER the RAM copy exists)" || bad "live boot: no Korean font (fontpack_boot ran before live_try?)"
 python3 - $B/live.ppm <<'PY' && ok "the live desktop comes up, with the INSTALL icon bottom right" || bad "live desktop"
 import sys
 from PIL import Image
@@ -55,13 +56,13 @@ python3 - build/os-image.img $B/target.img <<'PY' && ok "installed disk: system 
 import struct, sys
 src=open(sys.argv[1],'rb').read(); t=open(sys.argv[2],'rb').read()
 sec=lambda d,l: d[l*512:(l+1)*512]
-assert all(sec(src,l)==sec(t,l) for l in range(1,1733)), "system sectors differ"
+assert all(sec(src,l)==sec(t,l) for l in range(1,2373)), "system sectors differ"
 b=sec(t,0)
 assert b[424:432]==bytes(8), "the LIVE stamp leaked onto the installed disk"
 assert not any(b[446:510]), "the ISO's partition entry leaked onto the installed disk"
 assert b[510:512]==b'\x55\xaa'
 assert struct.unpack('<I',b[432:436])[0]==0 and struct.unpack('<I',b[436:440])[0]!=0, "install fields"
-assert sec(t,1733)[:4]==b'MWF2', "no MWFS root volume"
+assert sec(t,2373)[:4]==b'MWF2', "no MWFS root volume"
 PY
 
 # ---- 2b. the same install through the INSTALL window (double-click the icon, pick, type YES, install) ----
@@ -81,11 +82,11 @@ python3 - build/os-image.img $B/gui.img <<'PY' && ok "GUI-installed disk: system
 import struct, sys
 src=open(sys.argv[1],'rb').read(); t=open(sys.argv[2],'rb').read()
 sec=lambda d,l: d[l*512:(l+1)*512]
-assert all(sec(src,l)==sec(t,l) for l in range(1,1733)), "system sectors differ"
+assert all(sec(src,l)==sec(t,l) for l in range(1,2373)), "system sectors differ"
 b=sec(t,0)
 assert b[424:432]==bytes(8) and not any(b[446:510]) and b[510:512]==b'\x55\xaa'
 assert struct.unpack('<I',b[432:436])[0]==0 and struct.unpack('<I',b[436:440])[0]!=0
-assert sec(t,1733)[:4]==b'MWF2'
+assert sec(t,2373)[:4]==b'MWF2'
 PY
 run gui_boot "-drive file=$B/gui.img,format=raw,if=ide,index=0" "wait 20" "shot $B/gui_boot.ppm"
 python3 - $B/gui_boot.ppm <<'PY' && ok "the GUI-installed system boots alone and its desktop has NO INSTALL icon" || bad "GUI-installed boot"

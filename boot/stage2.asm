@@ -50,6 +50,11 @@ KERNEL_CHUNKS             equ 16  ; 16 x 64 sectors = 1024 sectors = 512KB budge
                                   ; See kernel/fs.h for how this budget lines up with
                                   ; where the file-storage slots start.)
 KERNEL_SECTORS_PER_CHUNK  equ 64
+; (1.1-alpha-14) What these 512 KB hold is the PACKED kernel (tools/pack_kernel.py: 8-byte header + one LZ4 block). It is staged at 0x10000 -- the
+; loader reads only as many sectors as the header says -- and unpacked in protected mode to KERNEL_RUN_ADDR (kernel/link.ld, MW_KERNEL_BASE),
+; so the unpacked kernel is no longer limited to what fits under 640 KB.
+KERNEL_RUN_ADDR           equ 0x900000
+KERNEL_MIN_KB             equ 0x0A00000 / 1024      ; the loader will not boot with less RAM than the kernel region's end (MW_KERNEL_END)
 KERNEL_START_LBA equ (1 + STAGE2_SECTORS)   ; LBA 0 is stage 1, then
                                             ; STAGE2_SECTORS sectors of
                                             ; this file, then the kernel
@@ -118,10 +123,70 @@ stage2_entry:
     add [rd_seg], ax
     mov ax, [rd_count]
     sub [rd_left], ax
-    jnz .load_loop
+    cmp byte [hdr_done], 0
+    jne .have_size
+    mov byte [hdr_done], 1
+    ; The first chunk is in: its header says how long the packed kernel is, so only that many sectors are read (a floppy or a CD is slow).
+    mov ax, KERNEL_LOAD_SEG
+    mov fs, ax
+    mov eax, [fs:0]                    ; packed length
+    test eax, eax
+    jz kernel_header_error
+    cmp eax, KERNEL_CHUNKS * KERNEL_SECTORS_PER_CHUNK * 512 - 8
+    ja kernel_header_error
+    add eax, 8 + 511
+    shr eax, 9                         ; total sectors
+    mov bx, KERNEL_CHUNKS * KERNEL_SECTORS_PER_CHUNK
+    sub bx, [rd_left]                  ; sectors read so far
+    cmp ax, bx
+    jbe .size_done                     ; everything is already in
+    sub ax, bx
+    mov [rd_left], ax
+    jmp .load_loop
+.size_done:
+    mov word [rd_left], 0
+.have_size:
+    cmp word [rd_left], 0
+    jne .load_loop
 
     mov si, msg_loaded
     call print_string
+
+    xor ax, ax
+    mov ax, 0xE801
+    int 0x15
+    jc .mem_probe_failed
+    cmp ah, 0x86                 ; some BIOSes signal "unsupported function" this way
+    je .mem_probe_failed
+    cmp ah, 0x80
+    je .mem_probe_failed
+
+    ; Total KB = 1024 (the first 1MB, which E801h doesn't count) +
+    ; AX (1-16MB range, already in KB) + BX*64 (above 16MB, in 64KB units)
+    movzx eax, ax
+    movzx ebx, bx
+    shl ebx, 6                   ; BX * 64
+    add eax, ebx
+    add eax, 1024
+    jmp .mem_probe_store
+
+.mem_probe_failed:
+    ; No usable answer from the BIOS -- store 0, which the kernel
+    ; treats as "couldn't verify, refuse to proceed" rather than
+    ; quietly assuming there's enough room. A real machine or emulator
+    ; new enough to offer a 640x480x32bpp VBE mode is, in every case
+    ; this was tested against, also new enough to answer E801h; this
+    ; path exists for honesty, not because it's expected to trigger.
+    xor eax, eax
+
+.mem_probe_store:
+    mov [0x9200], eax
+    cmp eax, KERNEL_MIN_KB             ; (1.1-alpha-14) the kernel is unpacked to 0x900000..0xA00000: refuse to touch memory that is not there
+    jae .ram_ok
+    mov si, msg_err_ram
+    call print_string
+    jmp $
+.ram_ok:
 
     ; ---- Find and switch to a real 640x480, 32 bits/pixel, direct-color
     ; VBE mode -- true color, not a fixed 256-entry palette ----
@@ -158,6 +223,30 @@ stage2_entry:
     mov ax, [0x6000 + 16]
     mov [mode_list_seg], ax
     mov [mode_list_off], si
+    mov [mode_list_seg0], ax       ; (kept so the scan can start over with the default size)
+    mov [mode_list_off0], si
+
+    ; 1.1-alpha-14: WHICH size. The byte at offset 440 of the boot sector (still at 0x7C00: nothing has overwritten it) is the size
+    ; Control Panel > Display > Settings asked for: 1 = 320x200; 2 = 854x480; 0 or anything else = 640x480 (bit 7 is "not confirmed yet", see kernel/apps/setting_display.h). (Offset 440 is free: 424..431 are the
+    ; LIVE fields, 432..439 the install fields, 446+ a partition table.) If the BIOS has no such mode the scan starts over with
+    ; 640x480 instead of giving up.
+    mov word [want_w], 640
+    mov word [want_h], 480
+    mov byte [want_bpp], 32        ; the colour depth is tried from the top: 32, then 24, 16 and 256 colours (see vbe_no_truecolor_mode)
+    xor ax, ax
+    mov es, ax
+    mov al, [es:0x7C00 + 440]
+    and al, 0x03                   ; bits 0-1 = the size; bit 7 = "the kernel has not asked Keep this size? yet"; bits 2-4 = the system font face (the kernel's)
+    cmp al, 1
+    jne .not_320
+    mov word [want_w], 320
+    mov word [want_h], 200
+    jmp .mode_scan_loop
+.not_320:
+    cmp al, 2                      ; 2 = 854x480
+    jne .mode_scan_loop
+    mov word [want_w], 854
+    mov word [want_h], 480
 
 .mode_scan_loop:
     mov ax, [mode_list_seg]
@@ -189,17 +278,22 @@ stage2_entry:
     ; MemoryModel==6 (direct color), and ModeAttributes bit 0 (supported
     ; by current hardware) + bit 7 (linear framebuffer available) both set.
     mov ax, [0x9000 + 18]          ; XResolution
-    cmp ax, 640
+    cmp ax, [want_w]
     jne .mode_scan_loop
     mov ax, [0x9000 + 20]          ; YResolution
-    cmp ax, 480
+    cmp ax, [want_h]
     jne .mode_scan_loop
-    mov al, [0x9000 + 25]          ; BitsPerPixel
-    cmp al, 32
+    mov al, [0x9000 + 25]          ; BitsPerPixel: the depth being tried now (32, 24, 16 or 8)
+    cmp al, [want_bpp]
     jne .mode_scan_loop
-    mov al, [0x9000 + 27]          ; MemoryModel
+    mov al, [0x9000 + 27]          ; MemoryModel: 6 = direct color (16/24/32 bpp), 4 = packed pixel (the 256-color modes)
     cmp al, 6
+    je .model_ok
+    cmp al, 4
     jne .mode_scan_loop
+    cmp byte [want_bpp], 8
+    jne .mode_scan_loop
+.model_ok:
     mov ax, [0x9000 + 0]           ; ModeAttributes
     and ax, 0x0081                 ; bit0 (supported) | bit7 (LFB available)
     cmp ax, 0x0081
@@ -217,15 +311,35 @@ stage2_entry:
     jmp vbe_done
 
 vbe_no_truecolor_mode:
-    ; No 640x480x32bpp direct-color mode was on offer. Rather than fall
-    ; back to the old 256-color mode and carry two entirely separate
-    ; graphics pipelines in the kernel forever (one real, one a museum
-    ; piece), this is treated the same as any other VBE failure: a
-    ; clear message and a halt. 640x480 at 32bpp has been close to
-    ; universally supported -- real hardware and every major emulator
-    ; alike -- for over two decades; a machine that can't offer it is a
-    ; genuinely unusual case this kernel chooses not to carry permanent
-    ; complexity for.
+    ; Nothing matched at this size and depth. First the depth ladder at the same size -- 32, 24, 16 (65536 colours), 8 (256 colours); 4, 16 and
+    ; 2 colours are not supported at all -- then, if the size itself is not on offer, the whole ladder again at 640x480.
+    mov al, [want_bpp]
+    cmp al, 8
+    je .size_done
+    mov ah, 24
+    cmp al, 32
+    je .depth_next
+    mov ah, 16
+    cmp al, 24
+    je .depth_next
+    mov ah, 8
+.depth_next:
+    mov [want_bpp], ah
+.rescan:
+    mov ax, [mode_list_seg0]
+    mov [mode_list_seg], ax
+    mov ax, [mode_list_off0]
+    mov [mode_list_off], ax
+    jmp stage2_entry.mode_scan_loop
+.size_done:
+    cmp word [want_w], 640
+    je .really_none
+    mov word [want_w], 640
+    mov word [want_h], 480
+    mov byte [want_bpp], 32
+    jmp .rescan
+.really_none:
+    ; Not even 640x480 in 256 colours: a clear message and a halt (the same as any other VBE failure).
     mov si, msg_no_truecolor
     call print_string
     jmp $
@@ -253,35 +367,6 @@ vbe_done:
     ; enough. AX=E801h reports memory between 1-16MB in AX (1KB units)
     ; and memory above 16MB in BX (64KB units); summed and stored for
     ; the kernel to check before it ever touches the backbuffer address.
-    xor ax, ax
-    mov ax, 0xE801
-    int 0x15
-    jc .mem_probe_failed
-    cmp ah, 0x86                 ; some BIOSes signal "unsupported function" this way
-    je .mem_probe_failed
-    cmp ah, 0x80
-    je .mem_probe_failed
-
-    ; Total KB = 1024 (the first 1MB, which E801h doesn't count) +
-    ; AX (1-16MB range, already in KB) + BX*64 (above 16MB, in 64KB units)
-    movzx eax, ax
-    movzx ebx, bx
-    shl ebx, 6                   ; BX * 64
-    add eax, ebx
-    add eax, 1024
-    jmp .mem_probe_store
-
-.mem_probe_failed:
-    ; No usable answer from the BIOS -- store 0, which the kernel
-    ; treats as "couldn't verify, refuse to proceed" rather than
-    ; quietly assuming there's enough room. A real machine or emulator
-    ; new enough to offer a 640x480x32bpp VBE mode is, in every case
-    ; this was tested against, also new enough to answer E801h; this
-    ; path exists for honesty, not because it's expected to trigger.
-    xor eax, eax
-
-.mem_probe_store:
-    mov [0x9200], eax
 
     ; ---- Enable A20 line (fast method via port 0x92) ----
     ; Without this, memory access wraps around at 1MB like it's still
@@ -300,6 +385,11 @@ vbe_done:
     mov cr0, eax
 
     jmp CODE_SEG:protected_mode_entry
+
+kernel_header_error:
+    mov si, msg_err_khdr
+    call print_string
+    jmp $
 
 disk_error:
     ; Not even one sector would read. Say exactly what and where: error name, the BIOS's code, the LBA, the drive.
@@ -537,15 +627,17 @@ print_string:
     ret
 
 msg_loaded:    db "MiniWin: kernel loaded, entering 32-bit mode...", 13, 10, 0
-; Boot errors have a code and a NAME; the full table (what each means and what to try) is in docs/dev/BOOT-PROCESS.md.
+; Boot errors have a code and a NAME; the full table (what each means and what to try) is in docs/en/dev/BOOT-PROCESS.md.
 ; MW-B01/B02 live in stage 1 (boot.asm), MW-C* in the partition chain loader (chain_mbr.asm).
+msg_err_ram:   db "MiniWin ERROR MW-B06 NOT_ENOUGH_RAM (the kernel is unpacked to 9-10 MB: at least 11 MB of RAM are needed)", 13, 10, 0
+msg_err_khdr:  db "MiniWin ERROR MW-B07 KERNEL_HEADER (the packed kernel on the disk has a bad length)", 13, 10, 0
 msg_err_kernel: db "MiniWin ERROR MW-B03 KERNEL_READ_FAILED", 0
 msg_ah:        db " (BIOS AH=", 0
 msg_lba:       db " LBA=", 0
 msg_dl:        db " DL=", 0
 msg_crlf:      db ")", 13, 10, 0
 msg_vbe_err:   db "MiniWin ERROR MW-B04 VBE_INFO_UNAVAILABLE (the BIOS has no VESA mode list)", 13, 10, 0
-msg_no_truecolor: db "MiniWin ERROR MW-B05 VBE_NO_640x480x32_MODE (no 640x480 truecolor VESA mode)", 13, 10, 0
+msg_no_truecolor: db "MiniWin ERROR MW-B05 VBE_NO_USABLE_MODE (no 640x480 VESA mode of 256+ colours)", 13, 10, 0
 
 ; Far pointer (segment:offset, kept as two separate words since real
 ; mode has no native 32-bit pointer type) to the BIOS's own list of
@@ -553,6 +645,11 @@ msg_no_truecolor: db "MiniWin ERROR MW-B05 VBE_NO_640x480x32_MODE (no 640x480 tr
 ; Block, then walked one entry at a time by the mode-scan loop above.
 mode_list_seg: dw 0
 mode_list_off: dw 0
+mode_list_seg0: dw 0
+mode_list_off0: dw 0
+want_w: dw 640
+want_h: dw 480
+want_bpp: db 32
 
 ; ============================================================
 ; Single reusable Disk Address Packet for the kernel-load loop above.
@@ -572,6 +669,7 @@ dap_lba:     dq 0
 
 ; The kernel-load loop's state. All of it lives here, not in registers (see the comment above the loop).
 rd_lba:      dd 0
+hdr_done:    db 0
 rd_seg:      dw 0
 rd_count:    dw 0
 rd_chunk:    dw 0
@@ -645,6 +743,53 @@ protected_mode_entry:
     ; between this and the kernel's own .bss at every build.
     mov esp, 0x9FC00
 
-    ; Off we go into the C kernel, loaded at 0x10000. This bootloader's
+    ; Unpack the kernel: LZ4 block at 0x10008 (packed length at 0x10000) -> KERNEL_RUN_ADDR. Flat 32-bit memory, A20 is on, so this is a plain
+    ; loop -- no BIOS, no segments. Each sequence is: a token (literal count in the high nibble, match length - 4 in the low one, 15 = more
+    ; bytes follow), the literals, a 16-bit match offset, the extra match-length bytes. The last sequence has literals only and ends the block.
+    cld
+    mov esi, 0x10008
+    mov ebx, [0x10000]
+    add ebx, esi                       ; end of the packed data
+    mov edi, KERNEL_RUN_ADDR
+.token:
+    movzx eax, byte [esi]
+    inc esi
+    mov ecx, eax
+    shr ecx, 4
+    cmp ecx, 15
+    jne .literals
+.more_lit:
+    movzx edx, byte [esi]
+    inc esi
+    add ecx, edx
+    cmp edx, 255
+    je .more_lit
+.literals:
+    rep movsb
+    cmp esi, ebx
+    jae .unpacked                      ; the last sequence: literals only
+    movzx ebp, word [esi]              ; match offset
+    add esi, 2
+    mov ecx, eax
+    and ecx, 15
+    cmp ecx, 15
+    jne .match
+.more_match:
+    movzx edx, byte [esi]
+    inc esi
+    add ecx, edx
+    cmp edx, 255
+    je .more_match
+.match:
+    add ecx, 4
+    mov edx, esi                       ; keep the read position of the packed data
+    mov esi, edi
+    sub esi, ebp                       ; the bytes to repeat (may overlap what is being written: a forward byte copy is exactly right)
+    rep movsb
+    mov esi, edx
+    jmp .token
+.unpacked:
+
+    ; Off we go into the C kernel, now at KERNEL_RUN_ADDR. This bootloader's
     ; entire job is now done. It was a good run.
-    jmp CODE_SEG:0x10000
+    jmp CODE_SEG:KERNEL_RUN_ADDR

@@ -54,6 +54,7 @@
 #define MWFS_E_SMALL     12
 #define MWFS_E_PERM      13                      /* a mount point or other place that is not a normal directory */
 #define MWFS_E_XDEV      14
+#define MWFS_E_RO        15                      /* a system directory: only root (in the terminal) may change it */
 
 static inline const char *mwfs_err_text(int e) {
     switch (e) {
@@ -72,6 +73,7 @@ static inline const char *mwfs_err_text(int e) {
         case MWFS_E_SMALL:   return "volume too small";
         case MWFS_E_PERM:    return "not allowed there";
         case MWFS_E_XDEV:    return "that would cross volumes";
+        case MWFS_E_RO:      return "read-only: only root can change this";
     }
     return "error";
 }
@@ -117,6 +119,16 @@ static inline int mwfs_name_ok(const char *name) {
     int n = 0;
     for (; name[n]; n++) {
         char c = name[n];
+        /* 1.1-alpha-14: a name may hold Hangul -- whole 3-byte UTF-8 syllables (U+AC00..D7A3) and compatibility jamo (U+3131..318E), the only
+         * non-ASCII text the OS can draw and type; every byte of it counts toward MWFS_NAME_MAX. Nothing else outside ASCII. */
+        if ((unsigned char)c >= 0x80) {
+            unsigned char b1 = (unsigned char)name[n + 1], b2 = b1 ? (unsigned char)name[n + 2] : 0;
+            if (((unsigned char)c & 0xF0) != 0xE0 || (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || n + 3 > MWFS_NAME_MAX) return 0;
+            unsigned cp = (((unsigned)c & 0x0F) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
+            if (!((cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0x3131 && cp <= 0x318E))) return 0;
+            n += 2;
+            continue;
+        }
         /* Space and parentheses are allowed from alpha-10 so that "DOC (1).TXT" (what Notepad names a second new document) is a
          * legal name -- but never a leading or trailing space, which nobody can see or type reliably. MiniShell takes such names
          * in double quotes. */

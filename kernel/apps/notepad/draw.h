@@ -34,28 +34,33 @@ static void draw_window(void) {
 
     /* The text, wrapped and scrollable. The wrapping rules live in np_rows_ex() (apps/notepad/save.h) and are repeated
      * here character for character; a row is drawn only if it is inside the window of rows the scroll bar shows.
-     * UTF-8 aware: a 3-byte sequence (0xE0 lead byte) is one Hangul syllable/jamo drawn via the Korean font, both
-     * scripts advance by FONT_CELL (Latin and Hangul come out of the same Galmuri11 font at the same 11x11 cell). */
+     * UTF-8 aware: a 3-byte sequence (0xE0 lead byte) is one Hangul syllable/jamo drawn via the Korean font and advances one
+     * FONT_CELL; a Latin letter advances its kerned width (np_adv() in save.h; one FONT_CELL with Kerning off). */
     int vis_rows = np_visible_rows(eh), limit = np_wrap_limit(ew), end_rel = 0;
     int total_rows = np_rows_ex(active_np, ew, &end_rel);
-    if (active_np->scroll_len != active_np->text_len) {                 /* the text changed: follow the typing to the end */
-        active_np->scroll_len = active_np->text_len;
-        active_np->scroll = total_rows > vis_rows ? total_rows - vis_rows : 0;
+    np_clamp();
+    int crow, crel;
+    np_pos_of(active_np->caret, &crow, &crel);                         /* where the caret is: the view follows it when it (or the text) changed */
+    if (active_np->scroll_len != active_np->text_len || active_np->scroll_caret != active_np->caret) {
+        active_np->scroll_len = active_np->text_len; active_np->scroll_caret = active_np->caret;
+        if (crow < active_np->scroll) active_np->scroll = crow;
+        else if (crow >= active_np->scroll + vis_rows) active_np->scroll = crow - vis_rows + 1;
     }
     if (active_np->scroll > total_rows - vis_rows) active_np->scroll = total_rows > vis_rows ? total_rows - vis_rows : 0;
     if (active_np->scroll < 0) active_np->scroll = 0;
     int first = active_np->scroll, x0 = ex + 2;
-    int sel = active_np->sel_all;                                       /* Edit > Select All: every glyph is drawn highlighted */
-    u32 text_fg = sel ? TH_TEXT_INVERSE : TH_FIELD_TEXT;
+    u32 slo = np_sel_lo(), shi = np_sel_hi();                            /* the selection [slo, shi): drawn highlighted */
     int rel = 0, row = 0;
     for (u32 i = 0; i < active_np->text_len; ) {
         int clen = ko_utf8_char_len((unsigned char)active_np->text_buf[i]);
+        int in_sel = i >= slo && i < shi;
+        u32 fg = in_sel ? TH_TEXT_INVERSE : TH_FIELD_TEXT;
         if (clen == 3 && i + 3 <= active_np->text_len) {
             if (rel > limit) { rel = 0; row++; }
             if (row >= first && row < first + vis_rows) {
                 int cp = ko_utf8_decode3(&active_np->text_buf[i]);
-                if (sel) bb_fillrect(x0 + rel, ey + 2 + (row - first) * (FONT_CELL + 1), FONT_CELL, FONT_CELL + 1, TH_ACCENT);
-                ko_font_draw_codepoint(x0 + rel, ey + 2 + (row - first) * (FONT_CELL + 1), cp, text_fg);
+                if (in_sel) bb_fillrect(x0 + rel, ey + 2 + (row - first) * FONT_LINE_H, FONT_CELL, FONT_LINE_H, TH_ACCENT);
+                ko_font_draw_codepoint(x0 + rel, ey + 2 + (row - first) * FONT_LINE_H, cp, fg);
             }
             rel += FONT_CELL;
             i += 3;
@@ -63,30 +68,32 @@ static void draw_window(void) {
         }
         char c = active_np->text_buf[i];
         if (c == '\n' || rel > limit) {
+            if (c == '\n' && in_sel && row >= first && row < first + vis_rows)         /* a selected line break shows as a half-cell block */
+                bb_fillrect(x0 + rel, ey + 2 + (row - first) * FONT_LINE_H, FONT_CELL / 2, FONT_LINE_H, TH_ACCENT);
             rel = 0; row++;
             if (c == '\n') { i++; continue; }
         }
+        int adv = np_adv(active_np->text_buf, active_np->text_len, i, 0);                  /* kerned advance (FONT_CELL with Kerning off) */
         if (row >= first && row < first + vis_rows) {
-            if (sel) bb_fillrect(x0 + rel, ey + 2 + (row - first) * (FONT_CELL + 1), FONT_CELL, FONT_CELL + 1, TH_ACCENT);
-            font_draw_char(x0 + rel, ey + 2 + (row - first) * (FONT_CELL + 1), c, text_fg);
+            if (in_sel) bb_fillrect(x0 + rel, ey + 2 + (row - first) * FONT_LINE_H, adv, FONT_LINE_H, TH_ACCENT);
+            if (font_kerning) font_draw_char_k(x0 + rel, ey + 2 + (row - first) * FONT_LINE_H, c, fg);
+            else font_draw_char(x0 + rel, ey + 2 + (row - first) * FONT_LINE_H, c, fg);
         }
-        rel += FONT_CELL;
+        rel += adv;
         i++;
     }
-    int cx = x0 + rel, cy = ey + 2 + (row - first) * (FONT_CELL + 1);
+    int cx = x0 + crel, cy = ey + 2 + (crow - first) * FONT_LINE_H;
 
-    /* Live preview of the syllable currently being composed (if Hangul mode is on and something's mid-composition),
-     * shown right at the cursor position before it's actually committed to active_np->text_buf. */
+    /* Live preview of the syllable currently being composed (Hangul mode), shown at the caret before it is committed to the text. */
     if (current_ime == IME_KOREAN && ko_ime_is_composing()) {
-        if (rel > limit) { rel = 0; row++; cx = x0; cy = ey + 2 + (row - first) * (FONT_CELL + 1); }
         int preview_cp = ko_ime_preview_codepoint();
-        if (preview_cp >= 0 && row >= first && row < first + vis_rows) {
+        if (preview_cp >= 0 && crow >= first && crow < first + vis_rows) {
             ko_font_draw_codepoint(cx, cy, preview_cp, TH_FIELD_TEXT);
-            cx += FONT_CELL; /* advance past the preview glyph so the cursor bar below is drawn after it, not overlapping it */
+            cx += FONT_CELL;
         }
     }
 
-    if (row >= first && row < first + vis_rows) bb_fillrect(cx, cy, 2, FONT_CELL, TH_FIELD_TEXT); /* text cursor */
+    if (crow >= first && crow < first + vis_rows) bb_fillrect(cx, cy, 2, FONT_CELL, TH_FIELD_TEXT); /* text cursor */
     sb_draw(active_np->id);                                                                   /* the scroll bar (ui/scrollbar.h) */
 }
 

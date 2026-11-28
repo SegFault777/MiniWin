@@ -7,92 +7,293 @@
  * format, so it stays under that license (see third_party/icon-bundle/NOTICE.md); the rest of the kernel is GPL-3.0-only.
  * Do not hand-edit: change the PNGs and re-run the script.
  *
- * One string per pixel row: '.' transparent, 'A' outline, 'B' fill. The arrow's tip is its top-left pixel (the hot spot);
- * the resize cursors are centred on the pointer. */
+ * One string per pixel row: '.' transparent, 'A' outline, 'B' fill. Each shape's _HX/_HY is its hot spot, the pixel that sits on the pointer
+ * position (see SHAPES in the script). */
 
-#define CURSOR_ARROW_W 12
-#define CURSOR_ARROW_H 12
-static const char *const cursor_arrow[12] = {
-    "A...........",
-    "AA..........",
-    "ABA.........",
-    "ABBA........",
-    "ABBBA.......",
-    "ABBBBA......",
-    "ABBBBAA.....",
-    "ABBBA.......",
-    "AAABA.......",
-    "A..ABA......",
-    "...ABA......",
-    "....AA......",
+#define CURSOR_ARROW_W 15
+#define CURSOR_ARROW_H 15
+#define CURSOR_ARROW_HX 0
+#define CURSOR_ARROW_HY 0
+static const char *const cursor_arrow[15] = {
+    "A..............",
+    "AA.............",
+    "ABA............",
+    "ABBA...........",
+    "ABBBA..........",
+    "ABBBBA.........",
+    "ABBBBBA........",
+    "ABBBBBBA.......",
+    "ABBBBAA........",
+    "ABAABA.........",
+    "AA.ABA.........",
+    "A...ABA........",
+    "....ABA........",
+    ".....ABA.......",
+    ".....AAA.......",
 };
 
-#define CURSOR_HRESIZE_W 12
-#define CURSOR_HRESIZE_H 12
-static const char *const cursor_hresize[12] = {
-    "............",
-    "............",
-    "...AA..AA...",
-    "..ABA..ABA..",
-    ".ABBAAAABBA.",
-    "ABBBBBBBBBBA",
-    ".ABBAAAABBA.",
-    "..ABA..ABA..",
-    "...AA..AA...",
-    "............",
-    "............",
-    "............",
+#define CURSOR_HELP_W 15
+#define CURSOR_HELP_H 15
+#define CURSOR_HELP_HX 0
+#define CURSOR_HELP_HY 0
+static const char *const cursor_help[15] = {
+    "A.......AAAA...",
+    "AA.....AAAAAA..",
+    "ABA...AAA..AAA.",
+    "ABBA..AA....AA.",
+    "ABBBA.AA....AA.",
+    "ABBBBA......AA.",
+    "ABBBBBA.....AA.",
+    "ABBBBBBA...AAA.",
+    "ABBBBAA...AAA..",
+    "ABAABA...AAA...",
+    "AA.ABA...AA....",
+    "A...ABA........",
+    "....ABA..AA....",
+    ".....ABA.AA....",
+    ".....AAA.......",
 };
 
-#define CURSOR_VRESIZE_W 12
-#define CURSOR_VRESIZE_H 12
-static const char *const cursor_vresize[12] = {
-    ".....A......",
-    "....ABA.....",
-    "...ABBBA....",
-    "..ABBBBBA...",
-    "..AAABAAA...",
-    "....ABA.....",
-    "....ABA.....",
-    "..AAABAAA...",
-    "..ABBBBBA...",
-    "...ABBBA....",
-    "....ABA.....",
-    ".....A......",
+#define CURSOR_HAND_W 15
+#define CURSOR_HAND_H 15
+#define CURSOR_HAND_HX 7
+#define CURSOR_HAND_HY 0
+static const char *const cursor_hand[15] = {
+    "....A..........",
+    "...ABA.........",
+    "...ABA.........",
+    "...ABAAA.......",
+    "AA.ABABAAA.....",
+    "ABAABABABAAA...",
+    "AABABABABABA...",
+    ".ABABBBABABA...",
+    ".ABBBBBBBABA...",
+    "..ABBBBBBBBA...",
+    "..ABBBBBBBA....",
+    "..ABBBBBBBA....",
+    "...ABBBBBBA....",
+    "...ABBBBBA.....",
+    "...AAAAAAA.....",
 };
 
-#define CURSOR_DIAG_NWSE_W 12
-#define CURSOR_DIAG_NWSE_H 12
-static const char *const cursor_diag_nwse[12] = {
-    "AAAAAA......",
-    "ABBBBA......",
-    "ABBBA.......",
-    "ABBBA.......",
-    "ABAABA......",
-    "AA..ABA..AA.",
-    ".....ABAABA.",
-    "......ABBBA.",
-    "......ABBBA.",
-    ".....ABBBBA.",
-    ".....AAAAAA.",
-    "............",
+#define CURSOR_IBEAM_W 15
+#define CURSOR_IBEAM_H 15
+#define CURSOR_IBEAM_HX 7
+#define CURSOR_IBEAM_HY 7
+static const char *const cursor_ibeam[15] = {
+    ".BBBBBBBBB.....",
+    ".BAAABAAAB.....",
+    ".BBBBABBBB.....",
+    "....BAB........",
+    "....BAB........",
+    "....BAB........",
+    "....BAB........",
+    "....BAB........",
+    "....BAB........",
+    "....BAB........",
+    "....BAB........",
+    "....BAB........",
+    ".BBBBABBBB.....",
+    ".BAAABAAAB.....",
+    ".BBBBBBBBB.....",
 };
 
-#define CURSOR_DIAG_NESW_W 12
-#define CURSOR_DIAG_NESW_H 12
-static const char *const cursor_diag_nesw[12] = {
-    ".....AAAAAA.",
-    ".....ABBBBA.",
-    "......ABBBA.",
-    "......ABBBA.",
-    ".....ABAABA.",
-    "AA..ABA..AA.",
-    "ABAABA......",
-    "ABBBA.......",
-    "ABBBA.......",
-    "ABBBBA......",
-    "AAAAAA......",
-    "............",
+#define CURSOR_WAIT_W 15
+#define CURSOR_WAIT_H 15
+#define CURSOR_WAIT_HX 7
+#define CURSOR_WAIT_HY 7
+static const char *const cursor_wait[15] = {
+    "AAAAAAAAA......",
+    "AAAAAAAAA......",
+    ".ABBBBBA.......",
+    ".ABBBBBA.......",
+    ".ABABABA.......",
+    ".ABBABBA.......",
+    "..ABBBA........",
+    "...ABA.........",
+    "..ABBBA........",
+    ".ABBABBA.......",
+    ".ABAAABA.......",
+    ".ABAAABA.......",
+    ".ABBBBBA.......",
+    "AAAAAAAAA......",
+    "AAAAAAAAA......",
+};
+
+#define CURSOR_WAIT_ARROW_W 15
+#define CURSOR_WAIT_ARROW_H 15
+#define CURSOR_WAIT_ARROW_HX 0
+#define CURSOR_WAIT_ARROW_HY 0
+static const char *const cursor_wait_arrow[15] = {
+    "A......AAAAAAAA",
+    "AA.....AAAAAAAA",
+    "ABA.....ABBBBA.",
+    "ABBA....ABBBBA.",
+    "ABBBA...ABAABA.",
+    "ABBBBA...ABBA..",
+    "ABBBBBA...AA...",
+    "ABBBBBBA.ABBA..",
+    "ABBBBAA.ABAABA.",
+    "ABAABA..ABAABA.",
+    "AA.ABA..ABBBBA.",
+    "A...ABAAAAAAAAA",
+    "....ABAAAAAAAAA",
+    ".....ABA.......",
+    ".....AAA.......",
+};
+
+#define CURSOR_MOVE_W 15
+#define CURSOR_MOVE_H 15
+#define CURSOR_MOVE_HX 7
+#define CURSOR_MOVE_HY 7
+static const char *const cursor_move[15] = {
+    ".......A.......",
+    "......ABA......",
+    ".....ABBBA.....",
+    "....ABBBBBA....",
+    "...AAAABAAAA...",
+    "..ABA.ABA.ABA..",
+    ".ABBAAABAAABBA.",
+    "ABBBBBBBBBBBBBA",
+    ".ABBAAABAAABBA.",
+    "..ABA.ABA.ABA..",
+    "...AAAABAAAA...",
+    "....ABBBBBA....",
+    ".....ABBBA.....",
+    "......ABA......",
+    ".......A.......",
+};
+
+#define CURSOR_NO_W 15
+#define CURSOR_NO_H 15
+#define CURSOR_NO_HX 7
+#define CURSOR_NO_HY 7
+static const char *const cursor_no[15] = {
+    "....AAAAA......",
+    "...ABBBBBA.....",
+    "..ABAAAAABA....",
+    ".ABA....ABBA...",
+    "ABA....ABAABA..",
+    "ABA...ABA.ABA..",
+    "ABA..ABA..ABA..",
+    "ABA.ABA...ABA..",
+    "ABAABA....ABA..",
+    ".ABBA....ABA...",
+    "..ABAAAAABA....",
+    "...ABBBBBA.....",
+    "....AAAAA......",
+    "...............",
+    "...............",
+};
+
+#define CURSOR_PEN_W 15
+#define CURSOR_PEN_H 15
+#define CURSOR_PEN_HX 0
+#define CURSOR_PEN_HY 0
+static const char *const cursor_pen[15] = {
+    "AAAA...........",
+    "ABBBA..........",
+    "ABBBBA.........",
+    "ABBBBBA........",
+    ".ABBBBBA.......",
+    "..ABBBBBA......",
+    "...ABBBBBA.....",
+    "....ABBBBBA....",
+    ".....ABBBABA...",
+    "......ABABBBA..",
+    ".......ABBBBBA.",
+    "........ABBBA..",
+    ".........ABA...",
+    "..........A....",
+    "...............",
+};
+
+#define CURSOR_HRESIZE_W 15
+#define CURSOR_HRESIZE_H 15
+#define CURSOR_HRESIZE_HX 7
+#define CURSOR_HRESIZE_HY 7
+static const char *const cursor_hresize[15] = {
+    "...AA.....AA...",
+    "..ABA.....ABA..",
+    ".ABBAAAAAAABBA.",
+    "ABBBBBBBBBBBBBA",
+    ".ABBAAAAAAABBA.",
+    "..ABA.....ABA..",
+    "...AA.....AA...",
+    "...............",
+    "...............",
+    "...............",
+    "...............",
+    "...............",
+    "...............",
+    "...............",
+    "...............",
+};
+
+#define CURSOR_VRESIZE_W 15
+#define CURSOR_VRESIZE_H 15
+#define CURSOR_VRESIZE_HX 7
+#define CURSOR_VRESIZE_HY 7
+static const char *const cursor_vresize[15] = {
+    "...A...........",
+    "..ABA..........",
+    ".ABBBA.........",
+    "ABBBBBA........",
+    "AAABAAA........",
+    "..ABA..........",
+    "..ABA..........",
+    "..ABA..........",
+    "..ABA..........",
+    "..ABA..........",
+    "AAABAAA........",
+    "ABBBBBA........",
+    ".ABBBA.........",
+    "..ABA..........",
+    "...A...........",
+};
+
+#define CURSOR_DIAG_NWSE_W 15
+#define CURSOR_DIAG_NWSE_H 15
+#define CURSOR_DIAG_NWSE_HX 7
+#define CURSOR_DIAG_NWSE_HY 7
+static const char *const cursor_diag_nwse[15] = {
+    "AAAAAAAA.......",
+    "ABBBBBA........",
+    "ABBBBA.........",
+    "ABBBA..........",
+    "ABBABA.....A...",
+    "ABA.ABA...AA...",
+    "AA...ABA.ABA...",
+    "A.....ABABBA...",
+    ".......ABBBA...",
+    "......ABBBBA...",
+    ".....ABBBBBA...",
+    "....AAAAAAAA...",
+    "...............",
+    "...............",
+    "...............",
+};
+
+#define CURSOR_DIAG_NESW_W 15
+#define CURSOR_DIAG_NESW_H 15
+#define CURSOR_DIAG_NESW_HX 7
+#define CURSOR_DIAG_NESW_HY 7
+static const char *const cursor_diag_nesw[15] = {
+    "....AAAAAAAA...",
+    ".....ABBBBBA...",
+    "......ABBBBA...",
+    ".......ABBBA...",
+    "A.....ABABBA...",
+    "AA...ABA.ABA...",
+    "ABA.ABA...AA...",
+    "ABBABA.....A...",
+    "ABBBA..........",
+    "ABBBBA.........",
+    "ABBBBBA........",
+    "AAAAAAAA.......",
+    "...............",
+    "...............",
+    "...............",
 };
 
 #endif

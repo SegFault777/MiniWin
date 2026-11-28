@@ -1,7 +1,7 @@
 ; SPDX-License-Identifier: GPL-3.0-only
 ; ============================================================
 ; Kernel entry stub -- this MUST be the very first code sitting at
-; 0x10000, because that's the address we pinky-promised the bootloader
+; 0x900000 (MW_KERNEL_BASE, kernel/link.ld), because that's the address we pinky-promised the bootloader
 ; we'd jump to. Its whole job in life is: clean up after the bootloader's
 ; mess, then call kmain() and get out of the way.
 ; ============================================================

@@ -6,6 +6,7 @@
 #include "tls.h"
 #include "serial.h"
 #include "httpresp.h"
+#include "h3.h"
 
 /* ============================================================
  * https.h -- http.h's counterpart, speaking exactly the same HTTP/1.1
@@ -25,7 +26,7 @@
  * silently pretend it isn't there.
  * ============================================================ */
 
-#define HTTPS_PATH_MAX 320
+#define HTTPS_PATH_MAX 1024
 
 typedef enum {
     HTTPS_IDLE = 0,
@@ -42,6 +43,9 @@ typedef struct {
     char host_header[80];
     char path[HTTPS_PATH_MAX];
     int  request_sent;
+    int  use_h3;              /* this load runs over QUIC (h3.h) instead of TLS over TCP */
+    char bare_host[80];       /* the name without :port: SNI, certificate check, Alt-Svc key */
+    u32  ip; u16 port; u8 seed[16];
 } https_client_t;
 
 static https_client_t https_client;
@@ -69,10 +73,59 @@ static inline void https_get(u32 server_ip, u16 port, const char *host, const ch
     net_log_ip(server_ip);
     serial_putc('\n');
 
+    {   /* remember what a fallback from QUIC to TCP needs */
+        u32 k = 0; for (; host[k] && k < sizeof(https_client.bare_host) - 1; k++) https_client.bare_host[k] = host[k];
+        https_client.bare_host[k] = 0;
+        https_client.ip = server_ip; https_client.port = port;
+        for (k = 0; k < 16; k++) https_client.seed[k] = entropy_seed[k];
+    }
+    u16 udp_port = 0;
+    https_client.use_h3 = h3_wanted(host, port, &udp_port);
+    int forced = h3_force_next; h3_force_next = 0;
+    h3_last_used = 0;
+    if (https_client.use_h3) {
+        h3_get(server_ip, udp_port, host, https_client.host_header, path, entropy_seed, forced);
+        h3.forced = (u8)forced;
+        return;
+    }
     tls_connect(server_ip, port, host, entropy_seed);   /* SNI / name check use the bare host, not host:port */
 }
 
+/* HTTP/3 flavour of https_poll(): QUIC handshake, request, answer. A failure before any response byte (and not forced by h3://) marks the
+ * host bad for the session and silently restarts the same load over TLS/TCP. */
+static inline https_state_t https_poll_h3(u64 now_packed) {
+    h3_state_t hs = h3_poll(now_packed);
+    if (hs == H3_FAILED) {
+        if (!h3.resp_started && !h3.forced) {
+            serial_puts("[HTTPS] HTTP/3 failed before any response: falling back to TLS over TCP\n");
+            h3_alt_set(https_client.bare_host, 0, 2);
+            hr_reset();
+            https_client.use_h3 = 0;
+            https_client.state = HTTPS_CONNECTING;
+            tls_connect(https_client.ip, https_client.port, https_client.bare_host, https_client.seed);
+        } else {
+            serial_puts("[HTTPS] HTTP/3 load failed, reason="); serial_put_dec((u32)qc.fail); serial_puts(" h3=0x"); serial_put_hex32(h3.err); serial_putc('\n');
+            https_client.state = HTTPS_FAILED;
+        }
+        return https_client.state;
+    }
+    if (hs == H3_AWAITING || hs == H3_DONE) {
+        if (hr_size_fatal()) { serial_puts("[HTTPS] response too large for the buffer, failing\n"); h3_close(); https_client.state = HTTPS_FAILED; return https_client.state; }
+        if (hs == H3_DONE || hr.complete) {
+            hr_finish();
+            serial_puts("[HTTPS] response complete over HTTP/3: status="); serial_put_dec((u32)hr.status); serial_puts(" bytes="); serial_put_dec(hr.len); serial_putc('\n');
+            h3_close();
+            h3_last_used = 1;
+            if (https_client.bare_host[0]) h3_alt_set(https_client.bare_host, h3.port, 1);   /* it works: keep using it for this host */
+            https_client.state = HTTPS_DONE;
+        } else https_client.state = HTTPS_AWAITING_RESPONSE;
+    }
+    return https_client.state;
+}
+
 static inline https_state_t https_poll(u64 now_packed) {
+    if (https_client.use_h3 && https_client.state != HTTPS_IDLE && https_client.state != HTTPS_DONE && https_client.state != HTTPS_FAILED)
+        return https_poll_h3(now_packed);
     switch (https_client.state) {
         case HTTPS_CONNECTING: {
             tls_state_t ts = tls_poll(now_packed);
@@ -124,6 +177,7 @@ static inline https_state_t https_poll(u64 now_packed) {
                             tcp_conn.recv_len == 0 && tls_conn.rx_raw_len == 0 && tls_conn.app_recv_len == 0;
             if (hr.complete || peer_done) {
                 hr_finish();
+                if (hr.alt_h3_port && https_client.bare_host[0]) h3_alt_set(https_client.bare_host, hr.alt_h3_port, 1);   /* Alt-Svc: next time over QUIC */
                 serial_puts("[HTTPS] response complete: status=");
                 serial_put_dec((u32)hr.status);
                 serial_puts(" bytes=");

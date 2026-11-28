@@ -19,7 +19,7 @@
 typedef struct { int present; u32 sectors; char model[41]; } atapi_dev_t;     /* sectors in 512-byte units */
 static atapi_dev_t atapi_devs[ATA_POSITIONS];
 static int atapi_inited = 0;
-static u8  atapi_cache[ATAPI_BLOCK];
+#define atapi_cache ((u8 *)MW_BSSX_ATAPI)                    /* ATAPI_BLOCK bytes, evicted from .bss (memmap.h); kernel.c zeroes the block before boot */
 static int atapi_cache_pos = -1;
 static u32 atapi_cache_blk = 0;
 

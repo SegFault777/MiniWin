@@ -134,6 +134,54 @@ static inline int pkcs1_verify(int hash_id, const u8 *data, u32 data_len,
     return 1;
 }
 
+/* Verifies an RSASSA-PSS signature (RFC 8017 8.1.2 / 9.1.2) with MGF1 over the same hash and a salt as long as the hash -- the only
+ * parameters TLS 1.3 (rsa_pss_rsae_sha256/384/512) and TLS 1.2's rsa_pss_rsae_* allow. Returns 1 only if the recovered encoded message
+ * has the 0xBC trailer, a zero-padded DB ending in 0x01 + salt, clear top bits, and hashes back to the same H. */
+static inline int pkcs1_pss_verify(int hash_id, const u8 *data, u32 data_len, const u8 *sig, u32 sig_len,
+                                   const bignum_t *modulus, u32 exponent) {
+    u32 hlen = hash_id == PKCS1_HASH_SHA256 ? 32u : hash_id == PKCS1_HASH_SHA384 ? 48u : hash_id == PKCS1_HASH_SHA512 ? 64u : 0u;
+    if (!hlen) return 0;
+    int bits = bn_bit_length(modulus);
+    u32 k = (u32)((bits + 7) / 8);
+    if (k < hlen * 2 + 2 || k > 512 || sig_len != k) return 0;
+    bignum_t sig_bn, rec_bn;
+    bn_from_bytes_be(&sig_bn, sig, sig_len);
+    bn_modpow_u32exp(&rec_bn, &sig_bn, exponent, modulus);
+    u8 full[512];
+    bn_to_bytes_be(&rec_bn, full, k);
+    u32 em_bits = (u32)bits - 1, em_len = (em_bits + 7) / 8;
+    const u8 *em = full;
+    if (em_len < k) { if (full[0] != 0) return 0; em = full + 1; }           /* modulus with bit length = 1 mod 8: one leading byte is always zero */
+    if (em_len < hlen + hlen + 2 || em[em_len - 1] != 0xBC) return 0;
+    u32 db_len = em_len - hlen - 1;
+    const u8 *masked = em, *h = em + db_len;
+    u32 top = 8 * em_len - em_bits;                                          /* bits of the first byte that must be zero */
+    if (top && (masked[0] >> (8 - top)) != 0) return 0;
+    u8 db[512];
+    for (u32 i = 0; i < db_len; i++) db[i] = masked[i];
+    for (u32 c = 0, off = 0; off < db_len; c++) {                            /* DB = maskedDB xor MGF1(H, db_len) */
+        u8 buf[64 + 4], d[64];
+        for (u32 i = 0; i < hlen; i++) buf[i] = h[i];
+        buf[hlen] = (u8)(c >> 24); buf[hlen + 1] = (u8)(c >> 16); buf[hlen + 2] = (u8)(c >> 8); buf[hlen + 3] = (u8)c;
+        pkcs1_hash(hash_id, buf, hlen + 4, d);
+        for (u32 i = 0; i < hlen && off < db_len; i++, off++) db[off] ^= d[i];
+    }
+    if (top) db[0] &= (u8)(0xFFu >> top);
+    u32 zeros = db_len - hlen - 1;                                           /* DB = 00..00 || 01 || salt(hlen) */
+    for (u32 i = 0; i < zeros; i++) if (db[i] != 0) return 0;
+    if (db[zeros] != 0x01) return 0;
+    u8 mp[8 + 64 + 64], mh[64];
+    pkcs1_hash(hash_id, data, data_len, mh);
+    for (u32 i = 0; i < 8; i++) mp[i] = 0;
+    for (u32 i = 0; i < hlen; i++) mp[8 + i] = mh[i];
+    for (u32 i = 0; i < hlen; i++) mp[8 + hlen + i] = db[zeros + 1 + i];
+    u8 hp[64];
+    pkcs1_hash(hash_id, mp, 8 + hlen + hlen, hp);
+    u8 diff = 0;
+    for (u32 i = 0; i < hlen; i++) diff |= (u8)(hp[i] ^ h[i]);
+    return diff == 0;
+}
+
 /* The original SHA-256-only entry point, kept so existing callers read the same. */
 static inline int pkcs1_verify_sha256(const u8 *data, u32 data_len,
                                         const u8 *sig, u32 sig_len,

@@ -17,9 +17,16 @@
 static int mx, my;                              /* the pointer: defined for real (with its start value) in ui/input.h */
 #define MB_ITEM_H     15
 #define MB_MAX_MENUS  5
-#define MB_MAX_ITEMS  8
+#define MB_MAX_ITEMS  14
 
-typedef struct { const char *en, *ko; } mb_txt_t;
+/* One label (title or item). `fl` and `help` are optional (items only): MBF_SEP draws a separator line above the item, MBF_BOLD is the default
+ * action (Windows 95 shows it in bold), MBF_OFF greys the item out -- it does nothing and stays open when clicked (an honest \"not built yet\").
+ * `help` is the line the window's status bar shows while the pointer is on the item. */
+#define MBF_SEP   1
+#define MBF_BOLD  2
+#define MBF_OFF   4
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"   /* most items are just { en, ko }; fl and help default to 0 */
+typedef struct { const char *en, *ko; int fl; const char *help; } mb_txt_t;
 typedef struct { mb_txt_t title; int n; mb_txt_t item[MB_MAX_ITEMS]; } mb_menu_t;
 
 static int mb_owner = -1;                       /* window id whose drop-down is open, -1 = none */
@@ -36,7 +43,23 @@ static inline int mb_title_x(const mb_menu_t *menus, int i, int wx) {
 }
 static inline int mb_drop_w(const mb_menu_t *m) {
     int w = 60;
-    for (int i = 0; i < m->n; i++) { int iw = ko_string_width(mb_str(&m->item[i])) + 16; if (iw > w) w = iw; }
+    for (int i = 0; i < m->n; i++) { int iw = ko_string_width(mb_str(&m->item[i])) + 16 + ((m->item[i].fl & MBF_BOLD) ? 1 : 0); if (iw > w) w = iw; }
+    return w;
+}
+#define MB_SEP_H 6                                  /* the gap a separator line adds above an item */
+/* Top of item i's row inside a drop-down whose frame starts at y (a separator's gap is above the row). */
+static inline int mb_item_y(const mb_menu_t *m, int i, int y) {
+    int t = y + 1;
+    for (int k = 0; k <= i; k++) { if (m->item[k].fl & MBF_SEP) t += MB_SEP_H; if (k < i) t += MB_ITEM_H; }
+    return t;
+}
+static inline int mb_drop_h(const mb_menu_t *m) { return mb_item_y(m, m->n - 1, 0) + MB_ITEM_H + 1; }
+
+/* The narrowest a window with this menu bar may be dragged to: every title fits, so the rightmost button is always on show (1.1-alpha-14).
+ * (3 pixels of border on the left, the same on the right.) */
+static inline int mb_bar_min_w(const mb_menu_t *menus, int n) {
+    int w = 6;
+    for (int i = 0; i < n; i++) w += mb_title_w(&menus[i]);
     return w;
 }
 
@@ -57,14 +80,32 @@ static void mb_draw_drop(int owner, int wx, int wy, const mb_menu_t *menus, int 
     if (mb_owner != owner || mb_menu_open < 0 || mb_menu_open >= n) return;
     const mb_menu_t *m = &menus[mb_menu_open];
     int x = mb_title_x(menus, mb_menu_open, wx), y = wy + TITLEBAR_H + MB_H, w = mb_drop_w(m);
-    bb_fillrect(x, y, w, m->n * MB_ITEM_H + 2, TH_FACE);
-    bb_rect(x, y, w, m->n * MB_ITEM_H + 2, TH_OUTLINE);
+    bb_fillrect(x, y, w, mb_drop_h(m), TH_FACE);
+    bb_rect(x, y, w, mb_drop_h(m), TH_OUTLINE);
     for (int i = 0; i < m->n; i++) {
-        int iy = y + 1 + i * MB_ITEM_H;
+        int iy = mb_item_y(m, i, y), fl = m->item[i].fl;
+        if (fl & MBF_SEP) { ui_hline(x + 2, iy - MB_SEP_H / 2 - 1, w - 4, TH_SHADOW); ui_hline(x + 2, iy - MB_SEP_H / 2, w - 4, TH_LIGHT); }
+        const char *label = mb_str(&m->item[i]);
+        if (fl & MBF_OFF) {                                                   /* greyed: an embossed label, no highlight */
+            ko_draw_mixed_string(x + 9, iy + 3, label, TH_LIGHT);
+            ko_draw_mixed_string(x + 8, iy + 2, label, TH_SHADOW);
+            continue;
+        }
         int hover = in_rect(mx, my, x + 1, iy, w - 2, MB_ITEM_H);
         u32 fg = ui_item(x + 1, iy, w - 2, MB_ITEM_H, hover);
-        ko_draw_mixed_string(x + 8, iy + 2, mb_str(&m->item[i]), fg);
+        ko_draw_mixed_string(x + 8, iy + 2, label, fg);
+        if (fl & MBF_BOLD) ko_draw_mixed_string(x + 9, iy + 2, label, fg);   /* the default action is bold */
     }
+}
+
+/* The help line of the item under the pointer in this window's open drop-down (for the status bar), or 0. */
+static const char *mb_hover_help(int owner, int wx, int wy, const mb_menu_t *menus, int n) {
+    if (mb_owner != owner || mb_menu_open < 0 || mb_menu_open >= n) return 0;
+    const mb_menu_t *m = &menus[mb_menu_open];
+    int x = mb_title_x(menus, mb_menu_open, wx), y = wy + TITLEBAR_H + MB_H, w = mb_drop_w(m);
+    for (int i = 0; i < m->n; i++)
+        if (in_rect(mx, my, x + 1, mb_item_y(m, i, y), w - 2, MB_ITEM_H)) return m->item[i].help;
+    return 0;
 }
 
 /* A left click at (px,py). Returns 1 if the menu machinery took it (the app should do nothing else with it):
@@ -78,7 +119,8 @@ static int mb_click(int owner, int wx, int wy, int ww, const mb_menu_t *menus, i
         const mb_menu_t *m = &menus[mb_menu_open];
         int x = mb_title_x(menus, mb_menu_open, wx), y = wy + TITLEBAR_H + MB_H, w = mb_drop_w(m);
         for (int i = 0; i < m->n; i++) {
-            if (in_rect(px, py, x + 1, y + 1 + i * MB_ITEM_H, w - 2, MB_ITEM_H)) {
+            if (in_rect(px, py, x + 1, mb_item_y(m, i, y), w - 2, MB_ITEM_H)) {
+                if (m->item[i].fl & MBF_OFF) return 1;                         /* a greyed item: swallowed, the menu stays open */
                 *menu_out = mb_menu_open; *item_out = i;
                 mb_close();
                 return 1;

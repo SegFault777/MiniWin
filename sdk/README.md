@@ -1,6 +1,7 @@
-# MiniWin SDK 2.0
+# MiniWin SDK 3.0
 
-(`sdk/VERSION`; `MW_SDK_VERSION` in `miniwin.h`. The SDK's version is not the ABI's: the ABI is `sys.abi_version`, 3 since 1.1-alpha-11.)
+(`sdk/VERSION`; `MW_SDK_VERSION` in `miniwin.h`. The SDK's version is not the ABI's: the ABI is `sys.abi_version` -- the syscall table is **API v4**, and **ABI v3** is the `int 0x80` calling convention of ring-3 programs.
+**New in SDK 3.0:** programs may be 60 KB (was 32); `mw_libc.h` has a heap (`mw_malloc`/`mw_free`/`mw_realloc`/`mw_calloc`, or your own with `mw_heap_new`), `mw_rand`, `mw_strtol`, `mw_qsort`, `mw_bsearch`; `MW_KEY_UP/DOWN/LEFT/RIGHT`; two bigger examples, `tetris.c` and `mines.c`.)
 
 Everything you need to write a program for MiniWin (a `.MWP` file) lives in this folder and the OS repository around it.
 A program is one C file, compiled freestanding for the 32-bit x86 kernel, linked to run at a fixed address, and copied into
@@ -9,12 +10,14 @@ A program is one C file, compiled freestanding for the 32-bit x86 kernel, linked
 ```
 sdk/
   include/miniwin.h     the header a program includes: the table's address (sys), colours, small inline helpers; pulls in the three below
-  include/mw_libc.h     strings, mw_snprintf, mw_isqrt, mw_muldiv (64-bit intermediate), sine/cosine, sort -- no libc needed
+  include/mw_libc.h     strings, mw_snprintf, mw_strtol, mw_isqrt, mw_muldiv (64-bit intermediate), sine/cosine, mw_rand, mw_qsort/mw_bsearch,
+                        a heap (mw_malloc, mw_free, mw_realloc, mw_calloc) -- no libc needed
   include/mw_gfx.h      lines, circles, gradients, aligned/wrapped text, mw_printf, bitmaps
   include/mw_ui.h       an immediate-mode toolkit: buttons, check boxes, text boxes, lists, progress bars, message boxes, file/clipboard helpers
   include/mwp_abi.h     the syscall table itself -- ONE definition, read by the kernel and by programs alike
   examples/             hello.c (clock, memory, icons), browse.c (folders + files), paint.c (mouse + saving a file),
-                        minicalc.c (calculator: toolkit, clipboard, own icon, set_size, args), crash.c (provokes every fault paging catches)
+                        minicalc.c (calculator: toolkit, clipboard, own icon, set_size, args), tetris.c (a whole game: keyboard, timing, set_size,
+                        a 7-bag), mines.c (Minesweeper: both mouse buttons, mw_calloc, a flood fill, the pop-up menu), crash.c (provokes every fault paging catches)
   build.sh              sdk/build.sh sdk/examples/hello.c            ->  build/hello.mwp
   install.sh            sdk/install.sh sdk/examples/hello.c HELLO.MWP  ->  writes it into build/os-image.img
 
@@ -68,7 +71,7 @@ for (;;) {
 
 1. **No `.bss`.** The loader copies the file and jumps in; it clears nothing. Do not rely on uninitialised globals being zero --
    use locals, or `sys.mem_alloc()` (zero-filled).
-2. **32 KB at most** for the whole file -- code, data and the icon/title trailer (the build checks, and says how close you are).
+2. **60 KB at most** (61,440 bytes: the loader's whole slot) for the whole file -- code, data and the icon/title trailer (the build checks, and says how close you are).
 3. **You own the screen while you run.** The desktop is not redrawn until you return, so draw everything every frame (or keep
    what you drew) and call `sys.present()`. Return from `mwp_entry()` to quit.
 4. **Poll, don't block.** `sys.key_poll()` returns 0 when no key is waiting. Do not `sleep_ms()` for long inside a loop that also
@@ -76,7 +79,8 @@ for (;;) {
 5. **Protection is partial.** With paging (1.1-alpha-11) a null pointer, a write into the kernel's code, a stack overflow, a divide by zero or a
    bad instruction stops *your* program in a window and nothing else (`examples/crash.c` provokes each). But a program still runs in ring 0, so
    a wild write into the kernel's data can crash the machine or damage the disk. Check what you pass to the kernel; test in QEMU first.
-   (Ring 3 is planned.)
+   **Build with `--ring3` (alpha-14) and none of that is true**: the program runs in ring 3, can touch nothing that is not its own, and a
+   fault stops only it (`examples/ring3.c`; docs/en/dev/MWP-PROGRAMS.md, "Ring 3"). The source is the same either way.
 
 ## Windows (since alpha-11)
 
@@ -101,17 +105,17 @@ Check `mw_has(2)` (or 3) before using anything beyond the version-1 group; a 1.1
 | drawing (v1) | `put_pixel`, `fill_rect`, `draw_rect`, `draw_string` (Latin), `draw_string_ko` (Latin + Hangul), `present`, `screen_w`, `screen_h` |
 | input | `key_poll` (v1), `mouse_poll(&x,&y,&buttons)` (v2: bit 0 = left, bit 1 = right; returns 1 when something changed) |
 | memory (v2) | `mem_alloc(n)` zero-filled, 16-aligned, 0 when out of memory; `mem_free(p)`; `mem_free_kb()`. At most 64 blocks and 4 MB per run; whatever you forget is freed when you return |
-| files (v2) | `file_size`, `file_read(path, buf, max)`, `file_write(path, data, len)`, `file_delete`, `dir_make`, `dir_list(path, callback, ctx)`; paths are absolute (`/docs/DOC.TXT`); errors are negative numbers, `err_text(e)` says what happened in words |
+| files (v2) | `file_size`, `file_read(path, buf, max)`, `file_write(path, data, len)`, `file_delete`, `dir_make`, `dir_list(path, callback, ctx)`; paths are absolute (`/home/docs/DOC.TXT`); errors are negative numbers, `err_text(e)` says what happened in words |
 | time (v2) | `ticks_ms()` (call at least every 2 s), `sleep_ms(n)`, `time_now(&t)` (the hardware clock) |
 | UI helpers (v2) | `draw_icon16`/`draw_icon12` (`MWI_*`), `text_width`, `bevel`, `button`, `window_frame(x,y,w,h,title,icon)` |
 | misc (v2) | `log(s)` to the serial port, `rand32()` |
 | window (v3) | `run_flags` (`MW_RUN_WINDOWED`), `set_title(s)`, `set_size(w, h)` (resize the window to that drawing area), `set_icon(argb16)`, `args` |
 | more (v3) | `clipboard_get/set` (shared with Notepad), `theme_color(MW_TH_*)`, `beep(hz, ms)` |
 
-A file written under `/docs` or `/progs` shows up on the desktop straight away.
+A file written under `/home/docs` or `/progs` shows up on the desktop straight away.
 
 ## Keeping the two sides in step
 
 `mwp_abi.h` is included by `kernel/mwp.h` and by `miniwin.h`, so the kernel and every program are compiled against the same
 layout. Fields are only ever **appended**; an existing field never moves or changes meaning. That is what lets a program built
-today keep running on a later kernel, and it is what the planned Ring 3 / windowed-program work builds on.
+today keep running on a later kernel; the ring-3 call numbers (`MW_SYS_*`) follow the same rule.

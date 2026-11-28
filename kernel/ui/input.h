@@ -6,7 +6,7 @@
  * (Split out of kmain() in pre-29; still one translation unit -- see the module map in kernel.c.) */
 
 /* ---- input state (these were locals of kmain's loop) ---- */
-static int mx = VGA_WIDTH / 2, my = VGA_HEIGHT / 2;
+static int mx = 320, my = 240;                    /* (set to the middle of the real screen at boot: see kmain) */
 static int awaiting_second_click = 0;   /* 1 = one icon click seen, waiting for a 2nd within the window */
 static u32 last_icon_click_tick = 0;
 static int awaiting_second_click_setting = 0;   /* same idea, but for the SETTING.MWP icon */
@@ -19,6 +19,19 @@ static int awaiting_second_click_files = 0; /* ...and for the MINIFILES.MWP icon
 static u32 last_files_click_tick = 0;
 static int awaiting_second_click_install = 0; /* ...and for the live disc's INSTALL.MWP icon */
 static u32 last_install_click_tick = 0;
+
+/* The narrowest width a window may be resized to: MIN_WIN_W, or -- for a window with a menu bar -- enough for ALL its menu titles, so
+ * the rightmost one can never be dragged out of sight (1.1-alpha-14). Korean titles are wider or narrower than English ones, so this
+ * is asked at every drag step, not once. */
+static int win_min_w(int id) {
+    int w = 0;
+    if (id == WIN_ID_SETTING)       w = mb_bar_min_w(setting_menu_list(), SETTING_MENU_N);
+    else if (id == WIN_ID_WEB)      w = mb_bar_min_w(web_menus, WEB_MENU_N);
+    else if (id == WIN_ID_TERMINAL) w = mb_bar_min_w(term_menus, TERM_MENU_N);
+    else if (id == WIN_ID_FILES)    w = mb_bar_min_w(files_menus, FILES_MENU_N);
+    else if (!PW_IS(id))            w = mb_bar_min_w(np_menus, NP_MENU_N);        /* a Notepad window */
+    return w > MIN_WIN_W ? w : MIN_WIN_W;
+}
 static int awaiting_second_click_file_slot = -1;   /* which file icon (if any) saw a first click */
 static u32 last_file_icon_click_tick = 0;
 static u32 tick = 0;
@@ -32,11 +45,10 @@ static int setting_click_result = 0;         /* what setting_click() said about 
  * follows the cursor without "snapping" its corner to it. One shared
  * mechanism now covers every Notepad window AND Setting, instead of
  * a separate pair of variables per window. */
-static int dragging_id = -1;
-static int drag_offset_x = 0, drag_offset_y = 0;
 
 /* One poll of the mouse: moves the pointer, then dispatches presses, drags and releases to whatever is under it. */
 static void handle_mouse(void) {
+    dlg_poll();                                   /* questions asked or answered since the last pass: their windows open or close (ui/dialog.h) */
     if (mouse_poll()) {
         if (mouse_abs_valid) {                    /* a USB tablet said exactly where the pointer is */
             mx = mouse_abs_x;
@@ -52,9 +64,17 @@ static void handle_mouse(void) {
 
         int left_now = mouse_left;
         int clicked = mouse_click_event; /* per-packet edge detection from the driver */
+        if (oobe_open) { oobe_mouse(mx, my, clicked); return; }                      /* the first-run setup / the logon prompt owns the mouse ... */
 
         /* ---- a scroll bar thumb being dragged (ui/scrollbar.h) ---- */
         if (sb_dragging()) { if (left_now) sb_drag(mx, my); else sb_release(); }
+        tf_poll_drag(mx, left_now);
+        ms_poll_drag(mx, left_now); dp_poll_drag(mx, left_now);                                              /* a slider of the Mouse sheet being dragged */                                              /* extending a text field's selection (ui/textfield.h) */
+        for (int ni = 0; ni < NOTEPAD_MAX; ni++) if (notepads[ni].sel_drag) {      /* extending a Notepad selection with the mouse */
+            notepad_t *keep = active_np; active_np = &notepads[ni];
+            if (left_now) np_mouse_drag(mx, my); else active_np->sel_drag = 0;
+            active_np = keep;
+        }
 
         /* ---- the mouse wheel scrolls the window under the pointer ---- */
         if (mouse_wheel) {
@@ -63,7 +83,8 @@ static void handle_mouse(void) {
             mouse_wheel = 0;
             (void)compute_hover_resize_zone(mx, my, &wh_id);
             if (wh_id == WIN_ID_FILES && files_in_tree(mx, my)) wh_id = SB_OWNER_FILES_TREE;     /* the wheel over the folder tree scrolls the tree */
-            if (wh_id >= 0) sb_wheel(wh_id, notches);
+            if (wh_id == WIN_ID_SETTING && (dt_wheel(notches) || ms_wheel(notches, mx, my) || dp_wheel(notches, mx, my))) { /* the zone list or the pointer list used it */ }
+            else if (wh_id >= 0) sb_wheel(wh_id, notches);
         }
 
         /* ---- drag in progress: move whichever window is being
@@ -100,9 +121,10 @@ static void handle_mouse(void) {
                 if (resizing_zone & RESIZE_W) { nx = resize_start_x + dx; nw = resize_start_w - dx; }
                 if (resizing_zone & RESIZE_N) { ny = resize_start_y + dy; nh = resize_start_h - dy; }
 
-                if (nw < MIN_WIN_W) {
-                    if (resizing_zone & RESIZE_W) nx -= (MIN_WIN_W - nw);
-                    nw = MIN_WIN_W;
+                int minw = win_min_w(resizing_id);
+                if (nw < minw) {
+                    if (resizing_zone & RESIZE_W) nx -= (minw - nw);
+                    nw = minw;
                 }
                 if (nh < MIN_WIN_H) {
                     if (resizing_zone & RESIZE_N) ny -= (MIN_WIN_H - nh);
@@ -124,19 +146,34 @@ static void handle_mouse(void) {
             }
         }
 
+        /* ---- the right-click menu (ui/ctxmenu.h): the right button opens one; while it is open the next left click belongs to it ---- */
+        if (mouse_rclick_event) { pm_context_at(mx, my); if (pm_status_msg) { status = pm_status_msg; pm_status_msg = 0; } }
+        else if (clicked && pm_open) {
+            pm_click(mx, my);
+            clicked = 0;
+            if (pm_status_msg) { status = pm_status_msg; pm_status_msg = 0; }
+        }
+
         if (clicked) {
+            tf_ime_flush(); web_ime_flush();                          /* a click commits the Hangul syllable in progress, wherever it is */
             /* Recomputed once per click since there are at most
              * WIN_ID_COUNT (5) windows -- cheap enough not to bother
              * caching, and it keeps this in sync with draw_taskbar()
              * by construction (same taskbar_layout() underneath). */
-            int taskbar_restore_id = taskbar_glyph_hit(mx, my, 0);
-            int taskbar_close_id   = taskbar_glyph_hit(mx, my, 1);
+            int taskbar_btn_id = taskbar_button_hit(mx, my);
 
             if (clock_popup_open) {
-                /* Purely informational popup, no controls inside it
-                 * -- any click (including on the clock itself again)
-                 * just closes it. */
+                /* The popup (ui/clock_popup.h): a click on the clock face or the calendar opens Control Panel > Date/Time;
+                 * a click anywhere else (including on the clock itself again) just closes it. */
+                int inside = clockpop_hit(mx, my);
                 clock_popup_open = 0;
+                if (inside) {
+                    setting.open = 1;
+                    if (win_is_minimized(WIN_ID_SETTING)) win_restore(WIN_ID_SETTING);
+                    win_z_raise(WIN_ID_SETTING);
+                    setting_sel = SP_DATETIME; setting_open_item(SP_DATETIME);
+                    status = t(STR_SETTING_OPENED);
+                }
             } else if (power_menu_open) {
                 /* Cascaded off the Start Menu's power item. Whatever
                  * this click was for -- an action or a miss -- both
@@ -155,7 +192,21 @@ static void handle_mouse(void) {
                  * cascades into its own flyout instead of resolving
                  * immediately, so it deliberately does NOT close the
                  * Start Menu the way the other two items do. */
-                if (start_menu_item_hit(mx, my, 0)) {
+                int smc = sm_depth > 0 ? sm_click(mx, my) : 0;             /* a click on a Programs flyout comes first */
+                if (smc == 1) {
+                    /* a folder opened or the "(Empty)" row: the menus stay up */
+                } else if (smc == 2) {
+                    const char *why = sm_launch(sm_target);
+                    if (why) status = why;
+                    start_menu_open = 0; sm_depth = 0;
+                } else if (smc == 3) {
+                    const char *why = startmenu_add_open();
+                    if (why) status = why;
+                    start_menu_open = 0; sm_depth = 0;
+                } else if (start_menu_item_hit(mx, my, STARTMENU_PROGRAMS_IDX)) {
+                    if (sm_depth > 0) sm_depth = 0; else sm_open();
+                    power_menu_open = 0;
+                } else if (start_menu_item_hit(mx, my, 0)) {
                     int slot = find_free_notepad_slot();
                     if (slot < 0) {
                         status = t(STR_ALL_NOTEPAD_WINDOWS_OPEN);
@@ -178,7 +229,7 @@ static void handle_mouse(void) {
                     status = t(STR_SETTING_OPENED);
                     start_menu_open = 0;
                 } else if (start_menu_item_hit(mx, my, 2)) {
-                    web_win.open = 1;
+                    web_win.open = 1; web_opened();
                     win_z_raise(WIN_ID_WEB);
                     status = t(STR_WEB_OPENED);
                     start_menu_open = 0;
@@ -192,58 +243,33 @@ static void handle_mouse(void) {
                     status = t(STR_FILES_OPENED);
                     start_menu_open = 0;
                 } else if (start_menu_item_hit(mx, my, STARTMENU_POWER_IDX)) {
-                    power_menu_open = 1;
+                    power_menu_open = 1; sm_depth = 0;
                 } else {
                     start_menu_open = 0; /* click outside dismisses everything */
                 }
             } else if (start_button_hit(mx, my)) {
-                start_menu_open = 1;
+                start_menu_open = 1; sm_depth = 0;
             } else if (clock_hit(mx, my)) {
                 clock_popup_open = 1;
-            } else if (taskbar_restore_id >= 0) {
-                win_restore(taskbar_restore_id);
-                if (taskbar_restore_id == WIN_ID_SETTING) status = t(STR_SETTING_RESTORED);
-                else if (taskbar_restore_id == WIN_ID_WEB) status = t(STR_WEB_RESTORED);
-                else if (taskbar_restore_id == WIN_ID_TERMINAL) status = t(STR_TERMINAL_RESTORED);
-                else if (taskbar_restore_id == WIN_ID_FILES) status = t(STR_FILES_RESTORED);
-                else if (taskbar_restore_id == WIN_ID_PROG) status = "PROGRAM RESTORED";
-                else status = t(STR_NOTEPAD_RESTORED);
-            } else if (taskbar_close_id >= 0) {
-                if (taskbar_close_id == WIN_ID_SETTING) {
-                    /* No unsaved-changes concept in Settings, so its
-                     * taskbar close just closes -- no warning needed. */
-                    setting.open = 0;
-                    setting.minimized = 0;
-                    win_z_remove(WIN_ID_SETTING);
-                } else if (taskbar_close_id == WIN_ID_WEB) {
-                    /* Same reasoning as Settings -- MiniWeb has no
-                     * unsaved state (a fetched page isn't a
-                     * document), so its taskbar close just closes. */
-                    web_win.open = 0;
-                    web_win.minimized = 0;
-                    win_z_remove(WIN_ID_WEB);
-                } else if (taskbar_close_id == WIN_ID_TERMINAL) {
-                    /* Same reasoning again -- a command scrollback
-                     * isn't a document either. */
-                    term_win.open = 0;
-                    term_win.minimized = 0;
-                    term_session_end();
-                    win_z_remove(WIN_ID_TERMINAL);
-                } else if (taskbar_close_id == WIN_ID_FILES) {
-                    files_win.open = 0;           /* a file list holds nothing to lose */
-                    files_win.minimized = 0;
-                    win_z_remove(WIN_ID_FILES);
-                } else if (taskbar_close_id == WIN_ID_PROG) {
-                    pw_close();                   /* a program in a window has no unsaved state the OS knows of: it is simply stopped */
+            } else if (taskbar_btn_id >= 0) {
+                /* A taskbar button (Windows 95 style, ui/taskbar.h): the pressed one (the front window) minimizes its window; a
+                 * minimized window's button restores it; the button of a window that is open but behind another brings it to the
+                 * front -- and the pressed look follows, because the pressed button is always the front window's. */
+                int id = taskbar_btn_id;
+                if (win_is_minimized(id)) {
+                    win_restore(id);
+                    if (id == WIN_ID_SETTING) status = t(STR_SETTING_RESTORED);
+                    else if (id == WIN_ID_WEB) status = t(STR_WEB_RESTORED);
+                    else if (id == WIN_ID_TERMINAL) status = t(STR_TERMINAL_RESTORED);
+                    else if (id == WIN_ID_FILES) status = t(STR_FILES_RESTORED);
+                    else if (PW_IS(id)) status = "PROGRAM RESTORED";
+                    else if (!DLG_IS(id)) status = t(STR_NOTEPAD_RESTORED);
+                } else if (id == taskbar_active_id()) {
+                    win_minimize(id);
                 } else {
-                    /* Minimized taskbar close also asks first, for
-                     * consistency with the window's own X button. */
-                    active_np = &notepads[taskbar_close_id];
-                    active_np->confirm_mode = CONFIRM_CLOSE;
-                    beep_warning();
-                    active_np->win.minimized = 0; /* bring it back on-screen so the dialog is visible */
-                    win_z_raise(taskbar_close_id);
+                    win_z_raise(id);
                 }
+                if (id < NOTEPAD_MAX) active_np = &notepads[id];        /* a Notepad that comes to the front also gets the keyboard */
             } else {
                 /* Topmost open+visible window whose rect (or resize
                  * margin) contains the click, z-order back-to-front
@@ -270,13 +296,18 @@ static void handle_mouse(void) {
                     resize_start_h = rw->h;
                 } else if (hit_id >= 0 && (sb_press(hit_id, mx, my) || sb_press(SB_H_BASE + hit_id, mx, my) || (hit_id == WIN_ID_FILES && sb_press(SB_OWNER_FILES_TREE, mx, my)) )) {
                     win_z_raise(hit_id);                       /* a press on a scroll bar: arrow, page jump or the start of a thumb drag */
+                } else if (DLG_IS(hit_id)) {
+                    dlg_click(hit_id, mx, my, tick);                  /* a question's own window (ui/dialog.h): its buttons, its title bar, its contents */
                 } else if (hit_id == WIN_ID_SETTING) {
                     /* Clicking anywhere on a window -- not just a
                      * control that does something -- brings it to
                      * the front, same as any real window manager. */
                     win_z_raise(WIN_ID_SETTING);
                     int mb_m, mb_i;
-                    if (setting_min_hit(mx, my)) {
+                    int sdlg = dlg_blocker(WIN_ID_SETTING);
+                    if (sdlg >= 0) {                                                 /* one of its questions is open (a window of its own): Setting is disabled until it is answered */
+                        dlg_activate(sdlg);
+                    } else if (setting_min_hit(mx, my)) {
                         pressed_btn_kind = BTN_MIN;
                         pressed_btn_win = WIN_ID_SETTING;
                     } else if (setting_max_hit(mx, my)) {
@@ -285,7 +316,7 @@ static void handle_mouse(void) {
                     } else if (setting_close_hit(mx, my)) {
                         pressed_btn_kind = BTN_CLOSE;
                         pressed_btn_win = WIN_ID_SETTING;
-                    } else if (mb_click(WIN_ID_SETTING, setting.x, setting.y, setting.w, setting_menus, SETTING_MENU_N, mx, my, &mb_m, &mb_i)) {
+                    } else if (mb_click(WIN_ID_SETTING, setting.x, setting.y, setting.w, setting_menu_list(), SETTING_MENU_N, mx, my, &mb_m, &mb_i)) {
                         if (mb_i >= 0) setting_menu_action(mb_m, mb_i);
                     } else if ((setting_click_result = setting_click(mx, my, tick)) != 0) {
                         if (setting_click_result == 2) status = t(STR_IME_MIN_ONE);
@@ -298,7 +329,9 @@ static void handle_mouse(void) {
                 } else if (hit_id == WIN_ID_WEB) {
                     int mb_m, mb_i;
                     win_z_raise(WIN_ID_WEB);
-                    if (web_min_hit(mx, my)) {
+                    if (web_about_open) {                                           /* the About box is a window of its own: the browser is disabled until it is answered */
+                        dlg_activate(DLG_WEB);
+                    } else if (web_min_hit(mx, my)) {
                         pressed_btn_kind = BTN_MIN;
                         pressed_btn_win = WIN_ID_WEB;
                     } else if (web_max_hit(mx, my)) {
@@ -307,22 +340,27 @@ static void handle_mouse(void) {
                     } else if (web_close_hit(mx, my)) {
                         pressed_btn_kind = BTN_CLOSE;
                         pressed_btn_win = WIN_ID_WEB;
+                    } else if (web_links_item_at(mx, my) >= 0 && web_links_open) {  /* a site of the Links drop-down */
+                        web_urlbar_focused = 0;
+                        int site = web_links_item_at(mx, my);
+                        web_links_open = 0;
+                        web_go_link(site);
                     } else if (mb_click(WIN_ID_WEB, web_win.x, web_win.y, web_win.w, web_menus, WEB_MENU_N, mx, my, &mb_m, &mb_i)) {
+                        web_links_open = 0;
                         if (mb_i >= 0) web_menu_action(mb_m, mb_i);
                     } else if (web_urlbar_hit(mx, my)) {
+                        web_links_open = 0;
                         web_urlbar_focused = 1;
                         rd_focus = 0;
-                    } else if (web_go_btn_hit(mx, my)) {
+                        tf_mouse_down(&web_urlbar_tf, web_urlbar_buf, TF_ASCII, mx, keyboard_shift_held());     /* the caret goes where you click */
+                    } else if ((web_tb_pressed = web_tb_hit(mx, my)) >= 0) {        /* a toolbar button (or Links): it fires on release */
+                        web_links_was_open = web_links_open;
+                        web_links_open = 0;
                         pressed_btn_kind = BTN_WEB_GO;
                         pressed_btn_win = WIN_ID_WEB;
                         web_urlbar_focused = 0;
-                    } else if (web_site_row_hit(mx, my, WEB_SITE_PYPI)) {
-                        web_urlbar_focused = 0;
-                        web_go(WEB_SITE_PYPI);
-                    } else if (web_site_row_hit(mx, my, WEB_SITE_GATEWAY)) {
-                        web_urlbar_focused = 0;
-                        web_go(WEB_SITE_GATEWAY);
                     } else if (web_page_click(mx, my)) {
+                        web_links_open = 0;
                         web_urlbar_focused = 0;       /* a click on the page: follow a link / use the scrollbar */
                     } else if (web_titlebar_drag_hit(mx, my) && !web_win.maximized) {
                         web_urlbar_focused = 0;
@@ -332,19 +370,20 @@ static void handle_mouse(void) {
                     } else {
                         web_urlbar_focused = 0;
                     }
-                } else if (hit_id == WIN_ID_PROG) {
-                    win_z_raise(WIN_ID_PROG);
+                } else if (PW_IS(hit_id)) {
+                    pw_select(hit_id);
+                    win_z_raise(hit_id);
                     if (pw_min_hit(mx, my)) {
                         pressed_btn_kind = BTN_MIN;
-                        pressed_btn_win = WIN_ID_PROG;
+                        pressed_btn_win = hit_id;
                     } else if (pw_max_hit(mx, my)) {
                         pressed_btn_kind = BTN_MAX;
-                        pressed_btn_win = WIN_ID_PROG;
+                        pressed_btn_win = hit_id;
                     } else if (pw_close_hit(mx, my)) {
                         pressed_btn_kind = BTN_CLOSE;
-                        pressed_btn_win = WIN_ID_PROG;
+                        pressed_btn_win = hit_id;
                     } else if (pw_titlebar_drag_hit(mx, my) && !pw_win.maximized) {
-                        dragging_id = WIN_ID_PROG;
+                        dragging_id = hit_id;
                         drag_offset_x = mx - pw_win.x;
                         drag_offset_y = my - pw_win.y;
                     }                             /* a click in the client area: the program sees it through pw_step() */
@@ -364,6 +403,7 @@ static void handle_mouse(void) {
                         if (mb_i >= 0) term_menu_action(mb_m, mb_i);
                     } else if (term_input_hit(mx, my)) {
                         term_input_focused = 1;
+                        tf_mouse_down(&term_input_tf, term_input_buf, term_input_flags(), mx, keyboard_shift_held());
                     } else if (term_titlebar_drag_hit(mx, my) && !term_win.maximized) {
                         term_input_focused = 0;
                         dragging_id = WIN_ID_TERMINAL;
@@ -398,17 +438,9 @@ static void handle_mouse(void) {
                     win_z_raise(hit_id);
 
                     if (active_np->confirm_mode != CONFIRM_NONE) {
-                        /* Modal to THIS window only -- other windows
-                         * remain fully interactive; only clicks that
-                         * land inside this one's rect even reach here. */
-                        if (confirm_yes_hit(mx, my)) {
-                            confirm_yes_action();
-                        } else if (confirm_no_hit(mx, my)) {
-                            confirm_no_action();
-                        } else if (confirm_close_hit(mx, my)) {
-                            pressed_btn_kind = BTN_CONFIRM_CLOSE;
-                            pressed_btn_win = hit_id;
-                        }
+                        /* Disabled while its question is open (the question is a window of its own, ui/dialog.h): a click here only
+                         * brings the question forward. Other windows remain fully interactive. */
+                        dlg_activate(hit_id);
                     } else if (in_rect(mx, my, btn_min_x(), btn_y(), BTN_W, BTN_H)) {
                         pressed_btn_kind = BTN_MIN;
                         pressed_btn_win = hit_id;
@@ -420,6 +452,8 @@ static void handle_mouse(void) {
                         pressed_btn_win = hit_id;
                     } else if (np_mb_m = -1, np_mb_i = -1, mb_click(hit_id, active_np->win.x, active_np->win.y, active_np->win.w, np_menus, NP_MENU_N, mx, my, &np_mb_m, &np_mb_i)) {
                         if (np_mb_i >= 0) np_menu_action(np_mb_m, np_mb_i);
+                    } else if (np_edit_hit(mx, my)) {
+                        np_mouse_down(mx, my, keyboard_shift_held());          /* a click puts the caret there; dragging selects */
                     } else if (titlebar_drag_hit(mx, my) && !active_np->win.maximized) {
                         /* start dragging: remember the grab offset so
                          * the window doesn't jump when the drag begins */
@@ -463,7 +497,7 @@ static void handle_mouse(void) {
                     }
                 } else if (in_rect(mx, my, ICON3_X, ICON3_Y, ICON3_W, ICON3_H)) {
                     if (awaiting_second_click_web && (tick - last_web_click_tick) < double_click_window) {
-                        web_win.open = 1;
+                        web_win.open = 1; web_opened();
                         win_z_raise(WIN_ID_WEB);
                         status = t(STR_WEB_OPENED);
                         awaiting_second_click_web = 0;
@@ -528,12 +562,18 @@ static void handle_mouse(void) {
          * the press state either way. Dragging off before letting
          * go cancels it -- same contract as any real button. ---- */
         if (mouse_release_event) files_release(mx, my);   /* MiniFiles' own buttons (OPEN/DELETE/REFRESH) fire on release */
+        if (mouse_release_event) dt_release(mx, my);      /* so do the Date/Time sheet's OK / Cancel / Apply and arrows */
+        if (mouse_release_event) ms_release(mx, my);      /* ... and the Mouse sheet's */
+        if (mouse_release_event) dp_release(mx, my);      /* ... and the Display sheet's */
+        if (mouse_release_event) fnt_release(mx, my);     /* ... and the Fonts folder's */
 
         if (mouse_release_event && pressed_btn_kind != BTN_NONE) {
             int kind = pressed_btn_kind, win = pressed_btn_win;
             int still_over = 0;
 
-            if (win == WIN_ID_SETTING) {
+            if (DLG_IS(win)) {
+                still_over = dlg_button_still_over(win, kind, mx, my);
+            } else if (win == WIN_ID_SETTING) {
                 if (kind == BTN_MIN) still_over = setting_min_hit(mx, my);
                 else if (kind == BTN_MAX) still_over = setting_max_hit(mx, my);
                 else if (kind == BTN_CLOSE) still_over = setting_close_hit(mx, my);
@@ -541,12 +581,13 @@ static void handle_mouse(void) {
                 if (kind == BTN_MIN) still_over = web_min_hit(mx, my);
                 else if (kind == BTN_MAX) still_over = web_max_hit(mx, my);
                 else if (kind == BTN_CLOSE) still_over = web_close_hit(mx, my);
-                else if (kind == BTN_WEB_GO) still_over = web_go_btn_hit(mx, my);
+                else if (kind == BTN_WEB_GO) still_over = web_about_open ? web_about_ok_hit(mx, my) : web_tb_hit(mx, my) == web_tb_pressed;
             } else if (win == WIN_ID_FILES) {
                 if (kind == BTN_MIN) still_over = files_min_hit(mx, my);
                 else if (kind == BTN_MAX) still_over = files_max_hit(mx, my);
                 else if (kind == BTN_CLOSE) still_over = files_close_hit(mx, my);
-            } else if (win == WIN_ID_PROG) {
+            } else if (PW_IS(win)) {
+                pw_select(win);
                 if (kind == BTN_MIN) still_over = pw_min_hit(mx, my);
                 else if (kind == BTN_MAX) still_over = pw_max_hit(mx, my);
                 else if (kind == BTN_CLOSE) still_over = pw_close_hit(mx, my);
@@ -559,11 +600,12 @@ static void handle_mouse(void) {
                 if (kind == BTN_MIN) still_over = in_rect(mx, my, btn_min_x(), btn_y(), BTN_W, BTN_H);
                 else if (kind == BTN_MAX) still_over = in_rect(mx, my, btn_max_x(), btn_y(), BTN_W, BTN_H);
                 else if (kind == BTN_CLOSE) still_over = in_rect(mx, my, btn_close_x(), btn_y(), BTN_W, BTN_H);
-                else if (kind == BTN_CONFIRM_CLOSE) still_over = confirm_close_hit(mx, my);
             }
 
             if (still_over) {
-                if (win == WIN_ID_SETTING) {
+                if (DLG_IS(win)) {
+                    dlg_button(win, kind);                          /* _ [] X of a question's window (ui/dialog.h) */
+                } else if (win == WIN_ID_SETTING) {
                     if (kind == BTN_MIN) {
                         win_minimize(WIN_ID_SETTING);
                         status = t(STR_SETTING_MINIMIZED);
@@ -599,7 +641,9 @@ static void handle_mouse(void) {
                         web_win.open = 0;
                         win_z_remove(WIN_ID_WEB);
                     } else if (kind == BTN_WEB_GO) {
-                        web_go_url();
+                        if (web_about_open) { if (web_tb_pressed == 99) web_about_open = 0; }
+                        else web_tb_fire(web_tb_pressed);
+                        web_tb_pressed = -1;
                     }
                 } else if (win == WIN_ID_FILES) {
                     if (kind == BTN_MIN) {
@@ -617,9 +661,10 @@ static void handle_mouse(void) {
                         files_win.open = 0;
                         win_z_remove(WIN_ID_FILES);
                     }
-                } else if (win == WIN_ID_PROG) {
+                } else if (PW_IS(win)) {
+                    pw_select(win);
                     if (kind == BTN_MIN) {
-                        win_minimize(WIN_ID_PROG);
+                        win_minimize(win);
                         status = "PROGRAM MINIMIZED";
                     } else if (kind == BTN_MAX) {
                         if (pw_win.maximized) { unmaximize_window(&pw_win); status = "PROGRAM RESTORED"; }
@@ -663,8 +708,6 @@ static void handle_mouse(void) {
                         /* Ask before closing, same Yes/No pattern as New. */
                         active_np->confirm_mode = CONFIRM_CLOSE;
                         beep_warning();
-                    } else if (kind == BTN_CONFIRM_CLOSE) {
-                        active_np->confirm_mode = CONFIRM_NONE;
                     }
                 }
             }
@@ -677,6 +720,7 @@ static void handle_mouse(void) {
 
 /* One poll of the keyboard: routes the key to the topmost window (page scrolling, text entry, dialogs, shortcuts). */
 static void handle_keyboard(void) {
+    dlg_poll();                                                    /* (a question that was just asked has its window -- and the keyboard -- before the key is routed) */
     /* ---- keyboard: routed to whichever window is topmost in
      * z-order, if (and only if) that's a Notepad window -- Setting
      * has no text fields, and if the desktop itself is topmost (or
@@ -684,10 +728,21 @@ static void handle_keyboard(void) {
      * also why raising a window on click matters beyond visuals:
      * the topmost window IS the keyboard focus. ---- */
     int k = keyboard_poll_key();
+    if (oobe_open) { oobe_key(k); k = KEY_NONE; }                                                  /* ... and the keyboard */
     int focused_id = -1;
     for (int zi = z_count - 1; zi >= 0; zi--) {
         int id = z_order[zi];
         if (win_is_open(id) && !win_is_minimized(id)) { focused_id = id; break; }
+    }
+
+    /* Right Alt (the 한/영 key) switches the input method for EVERY text box, not just Notepad's: a syllable in progress is committed
+     * first (Notepad's own composition too), then the next enabled IME is selected. */
+    if (k == KEY_RALT && focused_id >= 0) {
+        if (active_np && focused_id == active_np->id) np_commit_ime();      /* Notepad: the syllable goes in at the caret ... */
+        tf_ime_flush(); web_ime_flush();                                    /* ... a text box's or a page field's is already in its text */
+        ime_cycle_next();
+        status = (current_ime == IME_KOREAN) ? t(STR_HANGUL_MODE_ON) : t(STR_ENGLISH_MODE_ON);
+        k = KEY_NONE;
     }
 
     /* Scrolling the web page: Up/Down move three lines; with the URL bar NOT focused, Space pages
@@ -697,7 +752,9 @@ static void handle_keyboard(void) {
         int page = web_view_h() - 28;
         if (page < 14) page = 14;
         if (!web_urlbar_focused && rd_focus && k > 0) {       /* a text field on the page has the keyboard */
-            int r = rd_ctl_key(k);
+            u32 typed_in = rd_focus;
+            int r = web_ctl_key(k);                       /* (the Hangul IME in a page's text field: apps/web/view.h) */
+            if (r == 1) js_dom_input(typed_in);          /* the field's text changed: fire "input" */
             if (r == 2) { u32 f = rd_find_form(rd_focus); if (f) web_submit_form(f, 0); }
             k = KEY_NONE;
         }
@@ -709,7 +766,7 @@ static void handle_keyboard(void) {
 
     /* Settings (the Control Panel): arrows move between the icons, Enter opens one, Esc goes back from a page */
     if (focused_id == WIN_ID_SETTING) {
-        setting_key(k);
+        if (dlg_blocker(WIN_ID_SETTING) < 0) setting_key(k);                   /* (disabled while one of its questions is open) */
         k = KEY_NONE;
     }
 
@@ -720,8 +777,15 @@ static void handle_keyboard(void) {
     }
 
     /* A program running in a window gets the keys while its window is in front (it reads them through sys.key_poll) */
-    if (focused_id == WIN_ID_PROG) {
+    if (PW_IS(focused_id)) {
+        pw_select(focused_id);
         pw_push_key(k);
+        k = KEY_NONE;
+    }
+
+    /* A question (ui/dialog.h) in front: Notepad's Save changes? / Save As / Help boxes and MiniWeb's About box take the keys */
+    if (DLG_IS(focused_id)) {
+        dlg_key(focused_id, k);
         k = KEY_NONE;
     }
 
@@ -731,30 +795,12 @@ static void handle_keyboard(void) {
         k = KEY_NONE;
     }
 
-    if (focused_id >= 0 && focused_id != WIN_ID_SETTING && focused_id != WIN_ID_WEB && focused_id != WIN_ID_TERMINAL && focused_id != WIN_ID_FILES && focused_id != WIN_ID_PROG) {
+    if (focused_id >= 0 && focused_id != WIN_ID_SETTING && focused_id != WIN_ID_WEB && focused_id != WIN_ID_TERMINAL && focused_id != WIN_ID_FILES && !PW_IS(focused_id) && !DLG_IS(focused_id)) {
         active_np = &notepads[focused_id];
 
     if (active_np->confirm_mode != CONFIRM_NONE) {
-        /* keyboard shortcuts for the confirm dialog, so it can be
-         * driven without the mouse too */
-        if (active_np->confirm_mode == CONFIRM_SAVEAS) {
-            /* the Save As dialog is a text field: letters go INTO the name, so Y/N are not shortcuts here */
-            char c = (char)k;
-            if (c == '\n') saveas_do();
-            else if (c == 27) confirm_no_action();                   /* Esc */
-            else if (c == '\b') { if (active_np->saveas_len > 0) active_np->saveas_name[--active_np->saveas_len] = 0; }
-            else if (k > 0 && active_np->saveas_len < FS_NAME_MAXLEN &&
-                     ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == ' ' || c == '(' || c == ')')) {
-                active_np->saveas_name[active_np->saveas_len++] = c;
-                active_np->saveas_name[active_np->saveas_len] = 0;
-            }
-        } else if (active_np->confirm_mode == CONFIRM_INFO) {
-            if (k == '\n' || k == 27 || k == ' ' || k == 'y' || k == 'Y' || k == 'n' || k == 'N') confirm_yes_action();   /* any of these closes the Help dialog */
-        } else if (k == 'y' || k == 'Y') {
-            confirm_yes_action();
-        } else if (k == 'n' || k == 'N') {
-            confirm_no_action();
-        }
+        /* disabled while its question is open (the question is a window of its own, taken care of above): its dialog is minimized, so the keys wait */
+        (void)k;
     } else if (k == KEY_RALT && active_np->win.open && !active_np->win.minimized && mb_owner != active_np->id) {
         /* Right Alt cycles to the next ENABLED input method (see
          * SETTING.MWP > SYSTEM > IME) -- matches the 한/영 key
@@ -762,6 +808,8 @@ static void handle_keyboard(void) {
          * but that's gone now that IME selection lives in Settings. */
         ime_cycle_next();
         status = (current_ime == IME_KOREAN) ? t(STR_HANGUL_MODE_ON) : t(STR_ENGLISH_MODE_ON);
+    } else if (k < 0 && active_np->win.open && !active_np->win.minimized && mb_owner != active_np->id && np_key_nav(k)) {
+        /* the caret keys: arrows, Home, End (Shift extends the selection), Delete -- handled in apps/notepad/menus.h */
     } else if (k > 0 && active_np->win.open && !active_np->win.minimized && mb_owner != active_np->id) {
         char c = (char)k;
         if (!keyboard_ctrl_held() && (c == '\n' || c == '\b' || (c >= 32 && c < 127) || current_ime == IME_KOREAN) && np_before_typing(c)) c = 0;   /* typing replaces a selection; Backspace over one just deletes it */
@@ -769,7 +817,7 @@ static void handle_keyboard(void) {
         if (keyboard_ctrl_held()) {
             /* Ctrl+S / Ctrl+N / Ctrl+W accelerators, mirroring the
              * File menu and the title bar's close button */
-            if (ko_ime_is_composing()) ko_ime_commit(active_np->text_buf, &active_np->text_len, sizeof(active_np->text_buf));
+            np_commit_ime();
             if (np_ctrl_key(c)) {
                 /* Ctrl+Z/X/C/V/A: Edit menu accelerators (apps/notepad/menus.h) */
             } else if (c == 's' || c == 'S') {
@@ -786,66 +834,38 @@ static void handle_keyboard(void) {
             if (current_ime == IME_KOREAN && ko_ime_backspace()) {
                 /* consumed by the IME: undid one step of the syllable
                  * currently being composed, nothing else to do */
-            } else if (active_np->text_len > 0) {
-                int del = ko_utf8_last_char_len(active_np->text_buf, active_np->text_len);
-                active_np->text_len -= del;
-                active_np->text_buf[active_np->text_len] = 0;
+            } else if (active_np->caret > 0) {
+                np_del_range(np_char_back(active_np->caret), active_np->caret);          /* Backspace: the character before the caret */
             }
-        } else if (current_ime == IME_KOREAN && ko_ime_feed_key(c, active_np->text_buf, &active_np->text_len, sizeof(active_np->text_buf))) {
-            /* consumed as a jamo keystroke -- composition state
-             * updated (and/or a completed syllable was appended to
-             * active_np->text_buf) inside ko_ime_feed_key() itself */
-        } else if (c == '\n' || c == ' ' || (c >= 32 && c < 127)) {
-            if (current_ime == IME_KOREAN && ko_ime_is_composing()) {
-                /* a non-jamo key (space, enter, punctuation) always
-                 * flushes an in-progress syllable first, matching how
-                 * every real Hangul IME behaves */
-                ko_ime_commit(active_np->text_buf, &active_np->text_len, sizeof(active_np->text_buf));
+        } else {
+            u32 nb = active_np->text_len;               /* typing appends at the end, then np_rotate_new() moves it to the caret */
+            if (current_ime == IME_KOREAN && ko_ime_feed_key(c, active_np->text_buf, &active_np->text_len, sizeof(active_np->text_buf))) {
+                /* consumed as a jamo keystroke -- composition state updated (and/or a completed syllable appended) inside ko_ime_feed_key() */
+            } else if (c == '\n' || c == ' ' || (c >= 32 && c < 127)) {
+                /* a non-jamo key (space, enter, punctuation) always flushes an in-progress syllable first, like every real Hangul IME */
+                if (current_ime == IME_KOREAN && ko_ime_is_composing()) ko_ime_commit(active_np->text_buf, &active_np->text_len, sizeof(active_np->text_buf));
+                kstrcpy_append(active_np->text_buf, &active_np->text_len, sizeof(active_np->text_buf), c);
             }
-            kstrcpy_append(active_np->text_buf, &active_np->text_len, sizeof(active_np->text_buf), c);
+            np_rotate_new(nb);
         }
     }
-    } else if (focused_id == WIN_ID_WEB && web_urlbar_focused && k > 0) {
-        /* URL bar text entry -- deliberately NOT run through the
-         * Hangul IME the way Notepad's text is: a URL or search
-         * query is typed as plain ASCII here (DuckDuckGo Lite gets
-         * UTF-8 Hangul search terms just fine over the wire if
-         * someone really wants that, but composing them a jamo at a
-         * time into an address bar most people type ASCII hostnames
-         * into isn't worth the complexity -- see ko_ime_feed_key()'s
-         * use in the Notepad branch above for what that would even
-         * involve). Enter submits, exactly like every browser's
-         * address bar; Backspace deletes one byte (always safe
-         * here since nothing above ever pushes non-ASCII into this
-         * particular buffer). */
-        char c = (char)k;
-        if (c == '\n') {
+    } else if (focused_id == WIN_ID_WEB && web_urlbar_focused && k != KEY_NONE) {
+        /* URL bar text entry (ui/textfield.h): caret, selection, clipboard and the Hangul IME -- a Hangul search phrase is typed right
+         * here and goes out percent-encoded (web_urlencode). Enter submits, exactly like every browser's address bar. */
+        if (k == '\n') {
+            tf_ime_flush();
             web_go_url();
-        } else if (c == '\b') {
-            if (web_urlbar_len > 0) {
-                web_urlbar_len--;
-                web_urlbar_buf[web_urlbar_len] = 0;
-            }
-        } else if (c >= 32 && c < 127) {
-            kstrcpy_append(web_urlbar_buf, &web_urlbar_len, sizeof(web_urlbar_buf), c);
+        } else if (k != KEY_NONE) {
+            tf_key(&web_urlbar_tf, web_urlbar_buf, sizeof web_urlbar_buf, TF_ASCII, k, web_urlbar_sync);
         }
-    } else if (focused_id == WIN_ID_TERMINAL && term_input_focused && k > 0) {
-        /* Command-line text entry -- plain ASCII only, same reasoning
-         * as MINIWEB.MWP's URL bar just above: a command word like `peek`
-         * or `run` is typed on an ASCII keyboard, so this doesn't
-         * route through the Hangul IME either. Enter runs whatever's
-         * in term_input_buf (term_run_input() itself clears the
-         * buffer once it's done); Backspace deletes one byte. */
-        char c = (char)k;
-        if (c == '\n') {
+    } else if (focused_id == WIN_ID_TERMINAL && term_input_focused && k != KEY_NONE) {
+        /* Command-line text entry (ui/textfield.h): caret, selection, clipboard and the Hangul IME. Enter runs whatever is in
+         * term_input_buf (term_run_input() itself clears the buffer once it's done). */
+        if (k == '\n') {
+            tf_ime_flush();
             term_run_input();
-        } else if (c == '\b') {
-            if (term_input_len > 0) {
-                term_input_len--;
-                term_input_buf[term_input_len] = 0;
-            }
-        } else if (c >= 32 && c < 127) {
-            kstrcpy_append(term_input_buf, &term_input_len, sizeof(term_input_buf), c);
+        } else {
+            tf_key(&term_input_tf, term_input_buf, sizeof term_input_buf, term_input_flags(), k, term_input_sync);
         }
     }
 

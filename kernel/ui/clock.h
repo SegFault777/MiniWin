@@ -14,10 +14,10 @@
  * machine is, and this kernel's network stack (see kernel/net_stack.h)
  * goes up through ARP/IP/ICMP/UDP/DHCP but doesn't speak TCP or HTTP
  * yet. So instead, the timezone is a plain manual UTC offset, set in
- * SETTING.MWP > SYSTEM > Time Zone, and applied to the CMOS reading via
- * rtc_apply_offset(). Honest > fake.
+ * SETTING.MWP > Date/Time > Time Zone (a list of zones, tz.h), and applied to
+ * the CMOS reading via tz_local(). Honest > fake.
  * ============================================================ */
-static int tz_offset_hours = 9;  /* default UTC+9 (KST) -- arbitrary starting point, adjustable in Settings */
+/* the zone in use (tz_zone, tz_dst_auto) lives in tz.h */
 static int clock_popup_open = 0;
 
 static const char *weekday_names_en[7] = {
@@ -100,15 +100,20 @@ static void format_full_date(rtc_time_t *t, char *out, u32 outsz) {
     }
 }
 
-/* "UTC+9" / "UTC-5" -- shown in SETTING.MWP's Time Zone page. */
-static void build_tz_label(char *out, u32 outsz) {
+/* "UTC+9" / "UTC-5" / "UTC+5:30" (+ " (DST)" while daylight saving is in force) for a zone -- shown in Settings > Date/Time. */
+static void tz_label_for(char *out, u32 outsz, int zone, int automatic, rtc_time_t utc) {
+    int m = tz_minutes_for(utc, zone, automatic), a = m < 0 ? -m : m;
     u32 len = 0;
+    out[0] = 0;
     append_str(out, &len, outsz, "UTC");
-    kstrcpy_append(out, &len, outsz, tz_offset_hours >= 0 ? '+' : '-');
-    append_uint(out, &len, outsz, tz_offset_hours < 0 ? -tz_offset_hours : tz_offset_hours);
+    kstrcpy_append(out, &len, outsz, m >= 0 ? '+' : '-');
+    append_uint(out, &len, outsz, a / 60);
+    if (a % 60) { kstrcpy_append(out, &len, outsz, ':'); if (a % 60 < 10) kstrcpy_append(out, &len, outsz, '0'); append_uint(out, &len, outsz, a % 60); }
+    if (tz_dst_on(utc, zone, automatic)) append_str(out, &len, outsz, " (DST)");
 }
+static void build_tz_label(char *out, u32 outsz) { rtc_time_t now; rtc_read(&now); tz_label_for(out, outsz, tz_zone, tz_dst_auto, now); }
 
-#define CLOCK_W  90
+#define CLOCK_W  88
 #define CLOCK_H  14
 #define CLOCK_X  (VGA_WIDTH - CLOCK_W - 3)
 #define CLOCK_Y  (TASKBAR_Y + 2)
@@ -117,22 +122,26 @@ static int clock_hit(int px, int py) {
     return in_rect(px, py, CLOCK_X, CLOCK_Y, CLOCK_W, CLOCK_H);
 }
 
-#define DATE_POPUP_H 32
-
-static void draw_date_popup(void) {
-    rtc_time_t now;
-    rtc_read(&now);
-    rtc_time_t local = rtc_apply_offset(now, tz_offset_hours);
-    char date_str[40];
-    format_full_date(&local, date_str, sizeof(date_str));
-
-    int w = ko_string_width(date_str) + 16;
-    int x = CLOCK_X + CLOCK_W - w;
-    if (x < 2) x = 2;
-    int y = TASKBAR_Y - DATE_POPUP_H;
-
-    ui_panel(x, y, w, DATE_POPUP_H, TH_WINDOW_SHADOW);
-    ko_draw_mixed_string(x + 8, y + 11, date_str, TH_TEXT);
+/* The little yellow loudspeaker in front of the time (the Windows 95 tray look). 11x8; '#' outline, 'y' body, 'w' sound waves.
+ * It is only a picture: MiniWin has no sound driver yet. */
+static void draw_tray_speaker(int x, int y) {
+    static const char *const spk[8] = {
+        "....#......",
+        "...##...w..",
+        "##.y#....w.",
+        "#yyy#.w..w.",
+        "#yyy#.w..w.",
+        "##.y#....w.",
+        "...##...w..",
+        "....#......"
+    };
+    for (int r = 0; r < 8; r++)
+        for (int c = 0; c < 11; c++) {
+            char ch = spk[r][c];
+            if (ch == '#') bb_putpixel(x + c, y + r, TH_TEXT);
+            else if (ch == 'y') bb_putpixel(x + c, y + r, COL_YELLOW);
+            else if (ch == 'w') bb_putpixel(x + c, y + r, TH_SHADOW);
+        }
 }
 
 #endif

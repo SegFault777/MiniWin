@@ -53,7 +53,7 @@ log = qemu(["-drive", "file=%s,format=raw" % IMG], 10)
 check("IDE master boot", "LBA 0 on ide1" in boot_line(log), boot_line(log))
 
 log = qemu(["-device", "ich9-ahci,id=ahci"] + ahci(IMG, 0, True), 10)
-check("AHCI: the kernel lists the disk", "[AHCI] sata1 = port 0, 2048 sectors" in log)
+check("AHCI: the kernel lists the disk", "[AHCI] sata1 = port 0, 2880 sectors" in log)
 check("AHCI: ...and finds its own boot disk", "LBA 0 on sata1" in boot_line(log), boot_line(log))
 
 cmds = ["wait 14", "move 50 202", "click", "click", "wait 2", "move 300 307", "click", "type mw-test-pw", "key ret", "type mw-test-pw", "key ret", "wait 1", "type os-inst list", "key ret", "wait 2",
@@ -63,7 +63,7 @@ check("AHCI: two disks are both found", "sata2 = port 1, 16384 sectors" in log)
 a = open(DISK2, "rb").read(1048576); b = open(IMG, "rb").read()
 diff = sorted({i // 512 for i in range(1048576) if a[i] != b[i]})
 check("os-inst sata200: the whole system was written through AHCI and verified (only sector 0 = install id, and the freshly formatted root filesystem differ)",
-      diff[:1] == [0] and all(d == 0 or 1733 <= d <= 2047 for d in diff) and a[436:440] != b"\0\0\0\0", str(diff[:10]))
+      diff[:1] == [0] and all(d == 0 or 2373 <= d <= 2687 for d in diff) and a[436:440] != b"\0\0\0\0", str(diff[:10]))
 
 log = qemu(["-device", "ich9-ahci,id=ahci"] + ahci(IMG, 0) + ahci(DISK2, 1, True), 12)
 check("installed disk on the 2nd SATA port is found by its install id", "LBA 0 on sata2" in boot_line(log), boot_line(log))
@@ -83,7 +83,7 @@ def scsi(img, ident, boot=False):
 MPT = ["-device", "mptsas1068,id=scsi0"]
 
 log = qemu(MPT + scsi(IMG, 0, True), 12)
-check("SCSI: the kernel lists the disk", "[MPT] scsi1 = controller 0, target 0, 2048 sectors, QEMU QEMU HARDDISK" in log, log[-300:])
+check("SCSI: the kernel lists the disk", "[MPT] scsi1 = controller 0, target 0, 2880 sectors, QEMU QEMU HARDDISK" in log, log[-300:])
 check("SCSI: ...and finds its own boot disk", "LBA 0 on scsi1" in boot_line(log), boot_line(log))
 
 if os.path.exists(DISK2): os.remove(DISK2)
@@ -94,7 +94,7 @@ log = qemu(MPT + scsi(IMG, 0, True) + scsi(DISK2, 3), mon_cmds=cmds)
 check("SCSI: two targets (0 and 3) are both found", "target 3, 16384 sectors" in log, log[-300:])
 a = open(DISK2, "rb").read(1048576)
 diff = sorted({i // 512 for i in range(1048576) if a[i] != b[i]})
-check("os-inst scsi200: written through the MPT controller and verified", diff[:1] == [0] and all(d == 0 or 1733 <= d <= 2047 for d in diff) and a[436:440] != b"\0\0\0\0", str(diff[:10]))
+check("os-inst scsi200: written through the MPT controller and verified", diff[:1] == [0] and all(d == 0 or 2373 <= d <= 2687 for d in diff) and a[436:440] != b"\0\0\0\0", str(diff[:10]))
 log = qemu(MPT + scsi(IMG, 0) + scsi(DISK2, 3, True), 14)
 check("installed disk on SCSI target 3 is found by its install id", "LBA 0 on scsi2" in boot_line(log), boot_line(log))
 
@@ -128,12 +128,12 @@ changed = sorted({i // 512 for i in range(len(before)) if before[i] != after[i]}
 sys.path.insert(0, "tools")
 import mwfs
 try:
-    fv = mwfs.Vol(FLOPPY, 1733, 315); fv.open()
-    docs = [n for n, _, _ in fv.entries(fv.walk("/docs"))]
+    fv = mwfs.Vol(FLOPPY, 2373, 507); fv.open()
+    docs = [n for n, _, _ in fv.entries(fv.walk("/home/docs"))]
 except Exception as e:
     docs = ["error: %s" % e]
-check("floppy: a Notepad save is written to the floppy (only the root volume changes, and the document is in /docs)",
-      bool(changed) and min(changed) >= 1733 and "DOC.TXT" in docs, str(changed[:10]) + " " + str(docs))
+check("floppy: a Notepad save is written to the floppy (only the root volume changes, and the document is in /home/docs)",
+      bool(changed) and min(changed) >= 2373 and "DOC.TXT" in docs, str(changed[:10]) + " " + str(docs))
 
 # ---- NVMe (QEMU's `nvme` device: one controller per -device, namespace 1 is the drive) ----
 def nvme(img, n, boot=False):
@@ -142,7 +142,7 @@ def nvme(img, n, boot=False):
 if os.path.exists(DISK2): os.remove(DISK2)
 subprocess.check_call(["truncate", "-s", "8M", DISK2])
 log = qemu(nvme(IMG, 0, True), 12)
-check("NVMe: the kernel lists the SSD", "[NVMe] nvme1 = controller 0, namespace 1, 2048 sectors" in log, log[-300:])
+check("NVMe: the kernel lists the SSD", "[NVMe] nvme1 = controller 0, namespace 1, 2880 sectors" in log, log[-300:])
 check("NVMe: ...and finds its own boot disk", "LBA 0 on nvme1" in boot_line(log), boot_line(log))
 
 cmds = ["wait 14", "move 50 202", "click", "click", "wait 2", "move 300 307", "click", "type mw-test-pw", "key ret", "type mw-test-pw", "key ret", "wait 1", "type os-inst list", "key ret", "wait 2",
@@ -151,7 +151,7 @@ log = qemu(nvme(IMG, 0, True) + nvme(DISK2, 1), mon_cmds=cmds)
 check("NVMe: two controllers are both found", "nvme2 = controller 1, namespace 1, 16384 sectors" in log, log[-300:])
 a = open(DISK2, "rb").read(1048576)
 diff = sorted({i // 512 for i in range(1048576) if a[i] != b[i]})
-check("os-inst nvme200: written through NVMe and verified", diff[:1] == [0] and all(d == 0 or 1733 <= d <= 2047 for d in diff) and a[436:440] != b"\0\0\0\0", str(diff[:10]))
+check("os-inst nvme200: written through NVMe and verified", diff[:1] == [0] and all(d == 0 or 2373 <= d <= 2687 for d in diff) and a[436:440] != b"\0\0\0\0", str(diff[:10]))
 log = qemu(nvme(IMG, 0) + nvme(DISK2, 1, True), 14)
 check("installed disk on the 2nd NVMe controller is found by its install id", "LBA 0 on nvme2" in boot_line(log), boot_line(log))
 

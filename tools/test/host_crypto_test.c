@@ -77,26 +77,31 @@ int main(int argc, char **argv) {
 #endif
     }
 #ifdef HAVE_ECC_TESTS
-    /* The real trust store, through the real parser: every embedded root must parse, be a CA,
-     * and carry a usable key; and every root whose self-signature uses a scheme we support
-     * must VERIFY against itself -- roots are self-signed, so this checks ECDSA P-256/P-384
-     * and RSA/SHA-2 verification against genuine Mozilla-store certificates. */
+    /* The compact trust store: walk every entry the way tls_anchored_by_blob() does and check it is well formed -- a subject Name
+     * SEQUENCE, a key of a kind we can verify with, an RSA modulus of a sane size, an EC point that really is on its curve. (Whether a
+     * root's own signature is good is checked where the table is generated: tools/gen_trusted_roots.py has the full certificates.) */
     {
-        int rsa_keys = 0, ec_keys = 0, self_ok = 0, self_skipped = 0;
-        static x509_cert_t root;
-        for (int r = 0; r < TRUSTED_ROOT_COUNT; r++) {
-            checks++;
-            if (!x509_parse(trusted_roots[r], trusted_root_lens[r], &root) || !x509_has_usable_key(&root) || !root.is_ca) {
-                failures++; printf("FAIL: trusted root #%d does not parse as a usable CA\n", r); continue;
-            }
-            if (root.pubkey_valid) rsa_keys++; else ec_keys++;
-            if (!root.sig_alg_supported) { self_skipped++; continue; }
-            checks++;
-            if (x509_verify_signed_by(&root, &root)) self_ok++;
-            else { failures++; printf("FAIL: root #%d self-signature did not verify (scheme=%d hash=%d ec_group=%d)\n", r, root.sig_scheme, root.sig_hash, root.ec_group); }
+        int rsa_keys = 0, ec_keys = 0, bad = 0; u32 i = 0; int n = 0;
+        while (i < trusted_roots_blob_len) {
+            checks++; n++;
+            u32 nl = ((u32)trusted_roots_blob[i] << 8) | trusted_roots_blob[i + 1]; i += 2;
+            int ok = nl > 8 && trusted_roots_blob[i] == 0x30; i += nl;
+            u8 kind = trusted_roots_blob[i++]; const u8 *key = trusted_roots_blob + i;
+            if (kind == 1) {
+                u32 ml = ((u32)key[0] << 8) | key[1]; bignum_t m; bn_from_bytes_be(&m, key + 2, ml);
+                int bits = bn_bit_length(&m); u32 e = ((u32)key[2 + ml] << 24) | ((u32)key[3 + ml] << 16) | ((u32)key[4 + ml] << 8) | key[5 + ml];
+                ok = ok && bits >= 2000 && bits <= 4096 && (e & 1) && e >= 3; i += 6 + ml; rsa_keys++;
+            } else if (kind == 2 || kind == 3) {
+                ecc_curve_t *c = ecc_curve_by_group(kind == 2 ? 23 : 24); u32 pl = kind == 2 ? 65 : 97;
+                u8 rnd[48], priv[48], pub[97], shared[48]; for (int q = 0; q < 48; q++) rnd[q] = (u8)(q * 7 + 1);
+                ok = ok && c && key[0] == 4 && ecdh_keygen(c, rnd, priv, pub) && ecdh_shared(c, priv, key, pl, shared); i += pl; ec_keys++;   /* ecdh_shared refuses an off-curve point */
+            } else ok = 0;
+            if (!ok) { bad++; printf("FAIL: trust anchor #%d is malformed\n", n - 1); }
         }
-        printf("trust store: %d roots (%d RSA, %d EC); self-signatures verified: %d, unsupported scheme skipped: %d\n",
-               TRUSTED_ROOT_COUNT, rsa_keys, ec_keys, self_ok, self_skipped);
+        checks++;
+        if (n != TRUSTED_ROOT_COUNT || i != trusted_roots_blob_len) { failures++; printf("FAIL: trust table count/length mismatch (%d vs %d, %u vs %u)\n", n, TRUSTED_ROOT_COUNT, i, trusted_roots_blob_len); }
+        failures += bad;
+        printf("trust store: %d anchors (%d RSA, %d EC), %d malformed\n", n, rsa_keys, ec_keys, bad);
     }
 #endif
     printf("%d checks, %d failures\n", checks, failures);

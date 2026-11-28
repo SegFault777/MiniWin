@@ -33,6 +33,9 @@
  * isolation -- running a .mwp is exactly as trusted as running more
  * kernel code, because that is, mechanically, exactly what it is.
  *
+ * (1.1-alpha-14: the paragraph above describes the classic ring-0 program. A program marked MWP_FLAG_RING3 is loaded the same way but run in
+ * ring 3, in pages of its own, through `int 0x80` -- see kernel/ring3.h.)
+ *
  * What a .mwp file actually is: raw x86 machine code, compiled
  * freestanding (no libc, no startup files -- see tools/build_mwp.sh)
  * and linked to run starting at MWP_LOAD_ADDR (see below), with its
@@ -76,6 +79,7 @@
  * now would just be dead weight. */
 /* (MWP_SYSCALL_TABLE_ADDR itself comes from mwp_abi.h; the assert below proves it equals memmap.h's) */
 typedef char mw_assert_mwp_table_addr[(MWP_SYSCALL_TABLE_ADDR == MW_MWP_SYSCALL_ADDR) ? 1 : -1];
+typedef char mw_assert_prog_fits_slot[(PROG_MAX_BYTES <= MW_MWP_END - MW_MWP_LOAD_ADDR) ? 1 : -1];     /* a program file never outgrows the loader's slot */
 typedef char mw_assert_mwp_addrs[(MWP_LOAD_ADDR == 0x8F1000u && MWP_SYSCALL_TABLE_ADDR == 0x8F0000u) ? 1 : -1];
 
 /* The table's layout lives in sdk/include/mwp_abi.h, shared with the program side -- see the comments there (and the version
@@ -137,6 +141,8 @@ static void (*mwp_on_start)(void) = 0;
  * kernel to survive it doing anything else. */
 #include "mwp_trailer.h"                    /* the optional icon/title trailer: parsing and validation (host-tested) */
 static const char *mwp_load_error = 0;           /* why the last mwp_load() said no, when it is more than "the slot is bad" */
+static u16 mwp_loaded_flags = 0;                 /* the trailer flags of the program mwp_load() last loaded (MWP_FLAG_RING3 ...) */
+static u32 mwp_loaded_bytes = 0;                 /* ... and how many bytes of it are in the slot */
 
 /* Copies program `slot` to MWP_LOAD_ADDR and returns its entry function, or 0 if the slot is empty or anything about it looks wrong
  * (see mwp_run's comment: this loader never hands out an entry point into memory it did not fill completely). */
@@ -153,9 +159,10 @@ static inline mwp_entry_fn mwp_load(int slot) {
      * contain. (prog_load_slot() already returns 0 for any short read;
      * this check is the belt to that function's suspenders.) */
     if (got == 0 || got != len) return 0;
-    mwp_load_error = 0;
+    mwp_load_error = 0; mwp_loaded_flags = 0; mwp_loaded_bytes = got;
     mwp_trailer_t tr;
-    if (mwp_trailer_parse(dst, got, &tr)) {                          /* a program with a trailer: icon/title are the kernel's business, not code */
+    if (mwp_trailer_parse(dst, got, &tr)) {
+        mwp_loaded_flags = tr.flags;                          /* a program with a trailer: icon/title are the kernel's business, not code */
         if (tr.min_abi > MWP_ABI_VERSION) { mwp_load_error = "That program needs a newer MiniWin."; return 0; }
         if (entry_offset >= tr.payload_len) return 0;
     }
@@ -171,6 +178,7 @@ static inline mwp_entry_fn mwp_load(int slot) {
 static inline int mwp_run(int slot) {
     mwp_entry_fn entry = mwp_load(slot);
     if (!entry) return 0;
+    if (mwp_loaded_flags & MWP_FLAG_RING3) { mwp_load_error = "A ring-3 program needs memory protection, which this computer does not provide."; return 0; }
     if (mwp_on_start) mwp_on_start();
     entry();
     if (mwp_on_exit) mwp_on_exit();

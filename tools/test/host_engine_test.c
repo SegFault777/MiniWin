@@ -64,9 +64,12 @@ int main(void) {
       CHECK(p[1] == 0x01, "nbsp is stored as 0x01"); CHECK(p[4] == 0xEA && p[5] == 0xB0 && p[6] == 0x80, "Hangul kept as UTF-8"); CHECK(tn->b == 3 + 1 + 3 + 1 + 7 + 1, "text length (%u)", tn->b); }
     load("<img src=a><br/><input value=x><b>x<i>y</b>z</i><a href=1>p<a href=2>q");
     CHECK(count_tag(TG_A) == 2 && child_count(find_tag(TG_IMG, 0)) == 0, "void elements and nested <a>");
-    load("<div class=a id=b data-x=1 ONCLICK=zz title='t &amp; u'>x</div>");
+    load("<div class=a id=b data-x=1 ONMOUSEOVER=zz title='t &amp; u'>x</div>");
     { u32 n = find_tag(TG_DIV, 0); u32 l; const u8 *v = dom_attr(n, AT_TITLE, &l);
       CHECK(v && l == 5 && memcmp(v, "t & u", 5) == 0 && RD_NODES[n].b == 3, "attributes: decoded, unknown ones dropped (%u kept)", RD_NODES[n].b); }
+    load("<div ONCLICK=\"go()\" onload=a onmouseover=b>x</div>");   /* the five handler attributes js.h compiles are kept; every other on* is not */
+    { u32 n = find_tag(TG_DIV, 0); u32 l; const u8 *v = dom_attr(n, AT_ONCLICK, &l);
+      CHECK(v && l == 4 && memcmp(v, "go()", 4) == 0 && dom_has_attr(n, AT_ONLOAD) && RD_NODES[n].b == 2, "onclick/onload kept, onmouseover dropped (%u kept)", RD_NODES[n].b); }
 
     /* ---------- CSS ---------- */
     css_style_t s = prep_style("<style>p{color:red}.a{color:#00f}#i{color:green}p.a{margin:2px}</style><p class=a id=i>x</p>", TG_P, 0, 620);
@@ -148,7 +151,26 @@ int main(void) {
     { int h1 = layout("<body style='margin:0'><img src=x width=100 height=50><br><img src=y alt='hi there'>", 600);
       CHECK(count_kind(DL_IMG) == 2 && h1 >= 50, "images become placeholder boxes"); }
     layout("<body style='margin:0'><p style='margin:0'>한글 텍스트</p></body>", 600);
-    { rd_item_t *a = find_text("\xED\x95\x9C"); CHECK(a && a->w == 6 * 11, "Hangul: one cell per syllable (w=%d)", a ? a->w : -1); }
+    { rd_item_t *a = find_text("\xED\x95\x9C"); CHECK(a && a->w == 5 * 11 + txt_space(11), "Hangul: one cell per syllable, a kerned space between words (w=%d)", a ? a->w : -1); }
+    /* ---------- kerned page text (1.1-alpha-14) ---------- */
+    font_kerning = 1;
+    layout("<body style='margin:0'><p style='margin:0'>AVATAR</p></body>", 600);
+    { rd_item_t *a = find_text("AVATAR"); CHECK(a && a->w == txt_wk((const u8 *)"AVATAR", 6, 11, 0) && a->w < 6 * 11, "kerned word is narrower than six cells (w=%d)", a ? a->w : -1); }
+    layout("<body style='margin:0'><p style='margin:0'>iii lll</p></body>", 600);
+    { rd_item_t *a = find_text("iii"); CHECK(a && a->w == txt_wk((const u8 *)"iii", 3, 11, 0) + txt_space(11) + txt_wk((const u8 *)"lll", 3, 11, 0), "two words merge into one run with a kerned space (w=%d)", a ? a->w : -1); }
+    layout("<body style='margin:0'><pre style='margin:0'>AVATAR  x</pre></body>", 600);
+    { rd_item_t *a = find_text("AVATAR"); CHECK(a && a->w == 9 * 11, "pre text stays on the fixed cell grid (w=%d)", a ? a->w : -1); }
+    layout("<body style='margin:0'><p style='margin:0;font-weight:bold'>Wave</p></body>", 600);
+    { rd_item_t *a = find_text("Wave"); CHECK(a && a->w == txt_wk((const u8 *)"Wave", 4, 11, TF_BOLD), "bold letters keep a pixel of air (w=%d)", a ? a->w : -1); }
+    layout("<body style='margin:0'><p style='margin:0'>Supercalifragilisticexpialidocious</p></body>", 90);
+    { int rows = 0, maxw = 0; for (u32 i = 0; i < L.n; i++) if (RD_ITEMS[i].kind == DL_TEXT) { rows++; if (RD_ITEMS[i].x + RD_ITEMS[i].w > maxw) maxw = RD_ITEMS[i].x + RD_ITEMS[i].w; }
+      CHECK(rows >= 2 && maxw <= 90, "an over-long kerned word breaks to fit the line (%d pieces, right edge %d of 90)", rows, maxw); }
+    font_kerning = 0;                                        /* flipping the setting lays the page out again, with fixed cells */
+    rd_relayout(90, 400, 0);
+    { rd_item_t *a = find_text("Super"); CHECK(a && a->w % 11 == 0, "Kerning off: cells again, without a force-relayout (w=%d)", a ? a->w : -1); }
+    layout("<body style='margin:0'><p style='margin:0'>AVATAR</p></body>", 600);
+    { rd_item_t *a = find_text("AVATAR"); CHECK(a && a->w == 6 * 11, "Kerning off: six full cells (w=%d)", a ? a->w : -1); }
+    font_kerning = 1;
     CHECK(layout("<table><tr><td>" "x" "</table>", 40) > 0, "tiny viewport survives");
 
     /* ---------- forms ---------- */
@@ -223,6 +245,61 @@ int main(void) {
     CHECK(find_text("line1") && find_text("line2") && find_text("line2")->y > find_text("line1")->y, "plain text keeps its lines");
     rd_load_message("Oops <b>", "reason & more", ""); rd_relayout(600, 400, 1);
     CHECK(find_text("Oops <b>") && find_text("reason & more"), "messages are escaped, not parsed");
+
+    /* ---------- CSS3 visuals: radius, shadow, gradient, opacity ---------- */
+    s = prep_style("<style>p{border-radius:12px;box-shadow:3px 5px 8px #336;opacity:.5;background:#000;color:#fff}</style><p>x</p>", TG_P, 0, 620);
+    CHECK(s.radius == 8 && s.sh_dx == 2 && s.sh_dy == 3 && s.sh_blur == 6 && s.sh_color != CSS_NOCOLOR, "radius/shadow zoomed 11/16: r=%d dx=%d dy=%d blur=%d", s.radius, s.sh_dx, s.sh_dy, s.sh_blur);
+    CHECK(s.alpha == 127 && s.bg == 0x808080 && s.color == 0xBFBFBF, "opacity .5 fades bg and text towards what is behind: alpha=%d bg=%06x color=%06x", s.alpha, s.bg, s.color);
+    s = prep_style("<p style='border-radius:50%'>x</p>", TG_P, 0, 620);
+    CHECK(s.radius == 255, "border-radius:50%% is as round as it goes (%d)", s.radius);
+    s = prep_style("<p style='box-shadow:inset 0 0 4px red'>x</p>", TG_P, 0, 620);
+    CHECK(s.sh_color == CSS_NOCOLOR, "inset shadows are not drawn as outer ones");
+    s = prep_style("<p style='background:linear-gradient(to right,#f00,#00f)'>x</p>", TG_P, 0, 620);
+    CHECK(s.grad == 2 && s.bg == 0xFF0000 && s.bg2 == 0x0000FF, "gradient to right: grad=%d %06x -> %06x", s.grad, s.bg, s.bg2);
+    s = prep_style("<p style='background:linear-gradient(to top,#f00,#00f)'>x</p>", TG_P, 0, 620);
+    CHECK(s.grad == 1 && s.bg == 0x0000FF && s.bg2 == 0xFF0000, "gradient to top swaps the stops: %06x -> %06x", s.bg, s.bg2);
+    s = prep_style("<p style='background:linear-gradient(180deg,#f00,#00f);background-color:#0f0'>x</p>", TG_P, 0, 620);
+    CHECK(s.grad == 0 && s.bg == 0x00FF00, "a later background-color replaces the gradient");
+    s = prep_style("<p style='position:absolute;inset:4px 8px'>x</p>", TG_P, 0, 620);
+    CHECK(s.position == POS_ABSOLUTE && s.off[0].px == 3 && s.off[1].px == 6 && s.off[2].px == 3 && s.off[3].px == 6, "inset shorthand: %d %d %d %d", s.off[0].px, s.off[1].px, s.off[2].px, s.off[3].px);
+
+    layout("<body style='margin:0'><div style='width:100px;height:30px;background:#f00;border-radius:10px;box-shadow:4px 4px 0 #00f'>x</div></body>", 600);
+    { int shadow = -1, box = -1;
+      for (u32 i = 0; i < L.n; i++) if (RD_ITEMS[i].kind == DL_RECT) { if (RD_ITEMS[i].color == 0x0000FF) shadow = (int)i; if (RD_ITEMS[i].color == 0xFF0000) box = (int)i; }
+      CHECK(shadow >= 0 && box > shadow, "the shadow is painted before (under) the box");
+      CHECK(shadow >= 0 && box >= 0 && RD_ITEMS[box].x == 0 && RD_ITEMS[shadow].x == 3 && RD_ITEMS[shadow].y == RD_ITEMS[box].y + 3, "shadow offset 4px -> 3 device px");
+      CHECK(box >= 0 && RD_ITEMS[box].aux == 7, "radius reaches the painted rect (%d)", box >= 0 ? RD_ITEMS[box].aux : -1); }
+    layout("<body style='margin:0'><div style='width:100px;border:3px solid #0a0;border-radius:8px'>x</div></body>", 600);
+    CHECK(count_kind(DL_RING) == 1, "a uniform border with a radius is one ring (%d)", count_kind(DL_RING));
+    layout("<body style='margin:0'><div style='width:100px;border-left:3px solid #0a0;border-radius:8px;background:#eee'>x</div></body>", 600);
+    CHECK(count_kind(DL_RING) == 0 && count_kind(DL_RECT) >= 2, "an uneven border stays square strips");
+    layout("<body style='margin:0'><div style='height:20px;background:linear-gradient(#f00,#00f)'>x</div></body>", 600);
+    { int g = 0; for (u32 i = 0; i < L.n; i++) if (RD_ITEMS[i].kind == DL_RECT && (RD_ITEMS[i].flags & RF_GRAD_V) && RD_ITEMS[i].color2 == 0x0000FF) g = 1;
+      CHECK(g, "a gradient reaches the display list with its end colour"); }
+
+    /* ---------- position ---------- */
+    layout("<body style='margin:0'><p style='margin:0;position:relative;left:20px;top:10px'>shift</p><p style='margin:0'>after</p></body>", 600);
+    { rd_item_t *a = find_text("shift"), *b = find_text("after");
+      CHECK(a && b && a->x == 14 && a->y == 7 && b->x == 0 && b->y == 14, "relative: painted shifted (%d,%d), flow unchanged (after at %d,%d)", a ? a->x : -1, a ? a->y : -1, b ? b->x : -1, b ? b->y : -1); }
+    layout("<body style='margin:0'><div style='position:relative;width:200px;height:100px'>in<div style='position:absolute;right:10px;bottom:5px;width:40px;height:20px;background:#f00'>t</div></div><p style='margin:0'>flow</p></body>", 600);
+    { rd_item_t *r = 0; for (u32 i = 0; i < L.n; i++) if (RD_ITEMS[i].kind == DL_RECT && RD_ITEMS[i].color == 0xFF0000) r = &RD_ITEMS[i];
+      rd_item_t *f = find_text("flow");
+      CHECK(r && r->w == 28 && r->x + r->w == 138 - 7, "absolute right:10px lands 7 device px inside the box's right edge (x=%d w=%d)", r ? r->x : -1, r ? r->w : -1);
+      CHECK(r && r->y + r->h == 69 - 3, "bottom:5px sits 3px above the box bottom (y=%d h=%d)", r ? r->y : -1, r ? r->h : -1);
+      CHECK(f && f->y == 69, "an absolute box takes no room in the flow (flow at y=%d)", f ? f->y : -1); }
+    layout("<body style='margin:0'><p style='margin:0'>a</p><div style='position:absolute;top:50px;left:30px;background:#0f0'>fixedbox</div><p style='margin:0'>b</p></body>", 600);
+    { rd_item_t *a = find_text("a"), *b = find_text("b"), *x = find_text("fixedbox");
+      CHECK(a && b && x && b->y == a->y + a->h && x->y >= 34 && x->x >= 20, "absolute with no positioned ancestor is placed against the page, not in the flow (b at %d, box at %d,%d)", b ? b->y : -1, x ? x->x : -1, x ? x->y : -1); }
+
+    /* ---------- progress / meter / dialog ---------- */
+    layout("<body style='margin:0'><progress value=25 max=100 style='width:200px'></progress></body>", 600);
+    { int fill = 0, w = 0; for (u32 i = 0; i < L.n; i++) if (RD_ITEMS[i].kind == DL_RECT && RD_ITEMS[i].color == 0x3A7BD5) { fill++; w = RD_ITEMS[i].w; }
+      CHECK(fill == 1 && w > 25 && w < 45, "progress at 25%% fills a quarter of its bar (w=%d)", w); }
+    layout("<body style='margin:0'><meter value=0.9 min=0 max=1 low=0.3 high=0.7 optimum=1 style='width:100px'></meter><meter value=0.1 min=0 max=1 low=0.3 high=0.7 optimum=1 style='width:100px'></meter></body>", 600);
+    { int green = 0, red = 0; for (u32 i = 0; i < L.n; i++) if (RD_ITEMS[i].kind == DL_RECT) { if (RD_ITEMS[i].color == 0x2EA043) green++; if (RD_ITEMS[i].color == 0xD13438) red++; }
+      CHECK(green == 1 && red == 1, "meter colours follow low/high/optimum (green %d red %d)", green, red); }
+    layout("<body style='margin:0'><dialog>hidden</dialog><dialog open>shown</dialog></body>", 600);
+    CHECK(!find_text("hidden") && find_text("shown"), "<dialog> is only shown with the open attribute");
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;

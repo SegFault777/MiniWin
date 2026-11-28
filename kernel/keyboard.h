@@ -19,6 +19,9 @@
 #define SC_LEFT        0x4B
 #define SC_RIGHT       0x4D
 #define SC_RALT        0x38
+#define SC_HOME        0x47
+#define SC_END         0x4F
+#define SC_DEL         0x53
 
 /* What keyboard_poll_key() hands back for keys that aren't plain ASCII */
 #define KEY_NONE   0
@@ -27,6 +30,9 @@
 #define KEY_LEFT   -3
 #define KEY_RIGHT  -4
 #define KEY_RALT   -6
+#define KEY_HOME   -7
+#define KEY_END    -8
+#define KEY_DEL    -9
 
 /* US QWERTY scancode set 1 -> ASCII (unshifted). Index straight into this
  * with the raw scancode, no lookup table nonsense. */
@@ -72,6 +78,7 @@ static int ctrl_held = 0;
 static int ext_prefix_pending = 0;
 
 static inline int keyboard_ctrl_held(void) { return ctrl_held; }
+static inline int keyboard_shift_held(void) { return shift_held; }
 
 /* A small ring of keys that did not come from the i8042: the USB HID driver (usb/hid.h) pushes finished key codes here
  * (ASCII, or KEY_UP.. for the special ones) and sets shift_held/ctrl_held itself from the report's modifier byte. */
@@ -123,6 +130,9 @@ static inline int keyboard_poll_key(void) {
             case SC_LEFT:  return KEY_LEFT;
             case SC_RIGHT: return KEY_RIGHT;
             case SC_RALT:  return KEY_RALT;
+            case SC_HOME:  return KEY_HOME;
+            case SC_END:   return KEY_END;
+            case SC_DEL:   return KEY_DEL;
             default:       return KEY_NONE;
         }
     }

@@ -19,7 +19,22 @@
  * bigger (the kerned path for UI labels is further down: font_kern()). Any code doing manual `x += 8` character-spacing math
  * elsewhere in the kernel needs updating to FONT_CELL; see the UI
  * scale-up pass for that sweep. */
-#define FONT_CELL 11
+#define FONT_CELL font_cell
+
+/* 1.1-alpha-14: the font is no longer one fixed table. A FACE is a cell size plus a Latin table and a Hangul table whose glyphs are
+ * `font_cell` rows of u16 (MSB-aligned, so a 7-pixel face just uses fewer columns). The three pointers below select the face in use;
+ * they start on the built-in Galmuri11 (this file's tables and the inflated Hangul table), which is the only face the floppy image
+ * carries. Everything that reads a glyph goes through font_latin_glyph() / ko_glyph_for_codepoint(), and everything that lays text out
+ * uses FONT_CELL, so switching face is: set font_cell and the table pointers. (Galmuri7/9/14 and the Bold face come from the font pack
+ * on the full image; see docs/dev.) */
+static int font_cell = 11;
+static int font_desc = FONT_LATIN_DESC;       /* rows of DESCENDER under each Latin glyph of the face in use: the tails of g j p q y , that do not fit the square cell */
+
+static const u16 *font_cur_latin = &font_latin[0][0];                       /* FONT_LATIN_COUNT glyphs of font_cell + font_desc rows */
+/* The pitch of lines of text: the cell and the descender rows under it (13 for the 11-pixel face; it was FONT_CELL + 1 before the tails of g j p q y were
+ * kept, which made them touch the next line). */
+#define FONT_LINE_H (FONT_CELL + font_desc)
+static inline const u16 *font_latin_glyph(int i) { return font_cur_latin + i * (font_cell + font_desc); }   /* a Latin glyph is font_cell + font_desc rows */
 
 static inline char to_upper(char c) {
     if (c >= 'a' && c <= 'z') return c - 32;
@@ -30,10 +45,12 @@ static inline void font_draw_char(int x, int y, char c, u32 color) {
     if (c < FONT_LATIN_FIRST_CP || c >= FONT_LATIN_FIRST_CP + FONT_LATIN_COUNT) {
         return; /* don't know this character, and not gonna guess */
     }
-    const u16 *glyph = font_latin[(int)(unsigned char)c - FONT_LATIN_FIRST_CP];
+    const u16 *glyph = font_latin_glyph((int)(unsigned char)c - FONT_LATIN_FIRST_CP);
 
-    for (int row = 0; row < FONT_CELL; row++) {
+    /* the cell, then the descender rows under it (1.1-alpha-14: the tail of a "g" is no longer cut off at the cell's last row) */
+    for (int row = 0; row < FONT_CELL + font_desc; row++) {
         u16 bits = glyph[row];
+        if (!bits) continue;
         for (int col = 0; col < FONT_CELL; col++) {
             if (bits & (0x8000 >> col)) {
                 bb_putpixel(x + col, y + row, color);
@@ -53,62 +70,26 @@ static inline void font_draw_char(int x, int y, char c, u32 color) {
  *     second; the tightest row decides how much the pair may slide together while keeping one empty column there. That is how A/V,
  *     T/o, L/T, P/A close up and how l/l or H/H do not move at all -- the same idea a type designer's kerning table encodes by
  *     hand, computed here from the pixels (11 clz/ctz per pair, nothing stored). A pair never moves more than KERN_MAX pixels.
- * Only the Latin letters of UI labels are kerned (ko_draw_mixed_string / ko_string_width): Hangul syllables are full-cell
- * squares, and the shell, Notepad and every other fixed-grid surface keep using font_draw_string, so columns still line up.
+ * Latin letters are kerned everywhere text is proportional: UI labels (ko_draw_mixed_string / ko_string_width), every text field
+ * (ui/textfield.h), the Notepad text area, MiniShell's output (words kept on the column grid, see apps/terminal.h) and web page text
+ * (layout.h/render.h through font_kern.h). Hangul syllables are full-cell squares and are never kerned.
  * `font_kerning` is the switch (Settings > Text); off, ko_draw_mixed_string is exactly what it was in alpha-11.
  * ============================================================ */
-#define KERN_MAX 2
 static int font_kerning = 1;
+
+#include "font_kern.h"          /* the arithmetic below, on explicit glyphs (shared with the HTML engine) */
 
 static inline const u16 *fk_glyph(char c) {
     int i = (int)(unsigned char)c - FONT_LATIN_FIRST_CP;
-    return (i < 0 || i >= FONT_LATIN_COUNT) ? 0 : font_latin[i];
+    return (i < 0 || i >= FONT_LATIN_COUNT) ? 0 : font_latin_glyph(i);
 }
-static inline int fk_first(u16 b) { return b ? __builtin_clz((u32)b << 16) : 99; }     /* column (0 = leftmost) of the first pixel in a row */
-static inline int fk_last(u16 b)  { return b ? 15 - __builtin_ctz((u32)b) : -99; }     /* column of the last pixel in a row */
-static int fk_ink_l(const u16 *g) { int m = 99; for (int r = 0; r < FONT_CELL; r++) { int l = fk_first(g[r]); if (l < m) m = l; } return m; }
-static int fk_ink_r(const u16 *g) { int m = -99; for (int r = 0; r < FONT_CELL; r++) { int l = fk_last(g[r]); if (l > m) m = l; } return m; }
-
-/* A glyph only one or two columns wide (. , : ; i l) gets one extra empty column on EACH side: without it a full stop sits right
- * up against the curve of the letter before it and reads as part of that letter ("SETTING.MWP" looked like "SETTINGMWP"). */
-static int fk_pad(const u16 *g) { int l = fk_ink_l(g); return (l != 99 && fk_ink_r(g) - l + 1 <= 2) ? 1 : 0; }
-
+static inline int fk_ink_l(const u16 *g) { return fkx_ink_l(g, FONT_CELL); }
+static inline int fk_ink_r(const u16 *g) { return fkx_ink_r(g, FONT_CELL); }
+static inline int fk_pad(const u16 *g) { return fkx_pad(g, FONT_CELL); }
 /* how far to the right the NEXT character starts after `c` (kerned) */
-static int font_adv(char c) {
-    const u16 *g = fk_glyph(c);
-    if (!g) return FONT_CELL;
-    int l = fk_ink_l(g);
-    if (l == 99) return c == ' ' ? 4 : FONT_CELL;                     /* a blank glyph: only the space is narrow */
-    int w = fk_ink_r(g) - l + 2 + 2 * fk_pad(g);                      /* ink columns + 1 empty column (+ the narrow glyph's side columns) */
-    return w > FONT_CELL ? FONT_CELL : w;
-}
+static int font_adv(char c) { return fkx_adv(fk_glyph(c), c, FONT_CELL); }
 /* the extra shift (0 .. -KERN_MAX) between `a` and a following `b` */
-static int font_kern(char a, char b) {
-    const u16 *ga = fk_glyph(a), *gb = fk_glyph(b);
-    if (!ga || !gb) return 0;
-    int la = fk_ink_l(ga), lb = fk_ink_l(gb);
-    if (la == 99 || lb == 99) return 0;                               /* a space or blank: nothing to tuck under */
-    int adv = font_adv(a), pa = fk_pad(ga), pb = fk_pad(gb), best = 99;
-    for (int r = 0; r < FONT_CELL; r++) {
-        if (!ga[r] || !gb[r]) continue;                               /* only rows where BOTH letters have ink can collide */
-        /* ...but a pixel also touches the pixels one row above and below it: a full stop tucked beside the last pixel row of a "G"
-         * would otherwise slide up against the G's right-hand stroke (it ended up looking like part of the letter). So each side's
-         * edge in this row is the widest/narrowest of rows r-1..r+1. */
-        int ar = -99, bl = 99;
-        for (int q = r - 1; q <= r + 1; q++) {
-            if (q < 0 || q >= FONT_CELL) continue;
-            int e = fk_last(ga[q]), f = fk_first(gb[q]);
-            if (e > ar) ar = e;
-            if (f < bl) bl = f;
-        }
-        int gap = (adv + pb + bl - lb) - (pa + ar - la) - 1;          /* empty columns between them around this row */
-        if (gap < best) best = gap;
-    }
-    int want = (pa | pb) ? 2 : 1;                                     /* the tightest row keeps 1 empty column -- 2 next to a . , : i l, which read as part of the neighbour at 1 */
-    if (best == 99 || best <= want) return 0;                         /* no shared row, or already as tight as wanted */
-    int k = best - want;
-    return -(k > KERN_MAX ? KERN_MAX : k);
-}
+static int font_kern(char a, char b) { return fkx_kern(fk_glyph(a), fk_glyph(b), FONT_CELL); }
 /* one glyph with its ink starting exactly at x (the kerned advance counts from the ink, not from the cell) */
 static inline void font_draw_char_k(int x, int y, char c, u32 color) {
     const u16 *g = fk_glyph(c);
@@ -120,21 +101,18 @@ static inline void font_draw_char_k(int x, int y, char c, u32 color) {
 /* Plain-ASCII strings in the kerned style, for the many labels that are not Hangul-capable (taskbar, icon captions, title bars, buttons,
  * status bars): font_width_k() is how wide font_draw_k() paints it. With Settings > Text > Kerning off both are exactly the fixed-cell
  * font_draw_string() and FONT_CELL * length. */
-static int font_width_k(const char *s) {
-    int w = 0;
-    for (; *s; s++) w += font_kerning ? font_adv(*s) + (s[1] ? font_kern(*s, s[1]) : 0) : FONT_CELL;
-    return w;
-}
+/* (1.1-alpha-14) Both are UTF-8 aware now: a 3-byte Hangul syllable/jamo is one full FONT_CELL (drawn through the Korean font), Latin
+ * letters are kerned as before -- they ARE ko_string_width() / ko_draw_mixed_string() of font_ko.h, which come later in the include order. */
+static inline int ko_string_width(const char *s);
+static inline void ko_draw_mixed_string(int x, int y, const char *s, u32 color);
+static int font_width_k(const char *s) { return ko_string_width(s); }
 static inline void font_draw_string(int x, int y, const char *s, u32 color);
-static void font_draw_k(int x, int y, const char *s, u32 color) {
-    if (!font_kerning) { font_draw_string(x, y, s, color); return; }
-    for (; *s; s++) { font_draw_char_k(x, y, *s, color); x += font_adv(*s) + (s[1] ? font_kern(*s, s[1]) : 0); }
-}
+static void font_draw_k(int x, int y, const char *s, u32 color) { ko_draw_mixed_string(x, y, s, color); }
 
 static inline void font_draw_string(int x, int y, const char *s, u32 color) {
     int cx = x;
     while (*s) {
-        if (*s == '\n') { cx = x; y += FONT_CELL + 1; s++; continue; }
+        if (*s == '\n') { cx = x; y += FONT_LINE_H; s++; continue; }
         font_draw_char(cx, y, *s, color);
         cx += FONT_CELL;
         s++;
@@ -154,7 +132,7 @@ static inline void font_draw_string(int x, int y, const char *s, u32 color) {
 static inline void font_draw_char_vertical(int x, int y, char c, u32 color) {
     char u = to_upper(c);
     if (u < FONT_LATIN_FIRST_CP || u >= FONT_LATIN_FIRST_CP + FONT_LATIN_COUNT) return;
-    const u16 *glyph = font_latin[(int)(unsigned char)u - FONT_LATIN_FIRST_CP];
+    const u16 *glyph = font_latin_glyph((int)(unsigned char)u - FONT_LATIN_FIRST_CP);
 
     for (int row = 0; row < FONT_CELL; row++) {
         u16 bits = glyph[row];

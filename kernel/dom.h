@@ -85,8 +85,9 @@ static const char *const rd_tag_names[TG__COUNT] = {
 #undef X
 };
 
-/* ---- attributes: only the ones the engine acts on are kept (data-*, aria-*, onclick=... are dropped on
- * the floor, which also keeps 200KB of inline-JSON-in-attributes from eating the pool) ---- */
+/* ---- attributes: only the ones the engine acts on are kept (data-*, aria-*, and every on* attribute that is not
+ * onclick/oninput/onchange/onsubmit/onload are dropped on the floor, which also keeps 200KB of inline-JSON-in-attributes
+ * from eating the pool). The five on* ones are kept because js.h compiles them into event handlers. ---- */
 #define RD_ATTR_LIST(X) \
  X(ID,"id") X(CLASS,"class") X(HREF,"href") X(SRC,"src") X(ALT,"alt") X(STYLE,"style") X(TYPE,"type") X(VALUE,"value") \
  X(NAME,"name") X(COLSPAN,"colspan") X(ROWSPAN,"rowspan") X(WIDTH,"width") X(HEIGHT,"height") X(ALIGN,"align") X(VALIGN,"valign") \
@@ -94,7 +95,10 @@ static const char *const rd_tag_names[TG__COUNT] = {
  X(CELLSPACING,"cellspacing") X(PLACEHOLDER,"placeholder") X(CHECKED,"checked") X(SELECTED,"selected") X(DISABLED,"disabled") \
  X(HIDDEN,"hidden") X(OPEN,"open") X(TARGET,"target") X(TITLE,"title") X(ACTION,"action") X(METHOD,"method") X(FOR,"for") \
  X(FACE,"face") X(NOWRAP,"nowrap") X(TEXT,"text") X(LINK,"link") X(MAXLENGTH,"maxlength") X(READONLY,"readonly") X(REL,"rel") \
- X(MEDIA,"media") X(START,"start") X(BACKGROUND,"background") X(HSPACE,"hspace") X(VSPACE,"vspace") X(ROLE,"role") X(LANG,"lang")
+ X(MEDIA,"media") X(START,"start") X(BACKGROUND,"background") X(HSPACE,"hspace") X(VSPACE,"vspace") X(ROLE,"role") X(LANG,"lang") \
+ X(MAX,"max") X(MIN,"min") X(LOW,"low") X(HIGH,"high") X(OPTIMUM,"optimum") \
+ X(HTTP_EQUIV,"http-equiv") X(CONTENT,"content") \
+ X(ONCLICK,"onclick") X(ONINPUT,"oninput") X(ONCHANGE,"onchange") X(ONSUBMIT,"onsubmit") X(ONLOAD,"onload")
 
 enum {
     AT_NONE = 0,
@@ -714,8 +718,7 @@ static inline u32 dom_parse_attrs(const u8 *h, u32 len, u32 i, u32 *afirst, u32 
     }
 }
 
-static inline void dom_parse(const u8 *h, u32 len) {
-    dom_reset();
+static inline void dom_parse_run(const u8 *h, u32 len) {
     u32 i = 0;
     while (i < len && !dom_truncated) {
         if (h[i] != '<') {
@@ -806,6 +809,22 @@ static inline void dom_parse(const u8 *h, u32 len) {
         }
     }
     dom_txt_node = 0;
+}
+static inline void dom_parse(const u8 *h, u32 len) { dom_reset(); dom_parse_run(h, len); }
+
+/* Parses `h` as a fragment and appends the result to `parent` (innerHTML, document.write, insertAdjacentHTML...).
+ * The open-element stack is swapped for one that holds only `parent`, the tokenizer runs exactly as it does for a page,
+ * and the old stack comes back afterwards. Nothing here is the spec's fragment algorithm; it is the page parser
+ * wearing a fake moustache, and it fools everyone who matters. */
+static inline void dom_parse_fragment(u32 parent, const u8 *h, u32 len) {
+    u32 sv_stk[DOM_STACK_MAX], sv_sp = dom_sp;
+    int sv_head = dom_in_head, sv_skip = dom_skip_lf, sv_for = dom_foreign;
+    for (u32 i = 0; i < DOM_STACK_MAX; i++) sv_stk[i] = dom_stk[i];
+    dom_sp = 0; dom_stk[dom_sp++] = parent;
+    dom_in_head = 0; dom_txt_node = 0; dom_skip_lf = 0; dom_foreign = 0;
+    dom_parse_run(h, len);
+    for (u32 i = 0; i < DOM_STACK_MAX; i++) dom_stk[i] = sv_stk[i];
+    dom_sp = sv_sp; dom_in_head = sv_head; dom_skip_lf = sv_skip; dom_foreign = sv_for; dom_txt_node = 0;
 }
 
 /* The page's <title>, or "" -- the first title element's first text node, copied into `out` (NUL-terminated). */

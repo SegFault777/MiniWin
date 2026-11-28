@@ -257,7 +257,7 @@ static int mm_check(void) {
 
 /* Boot: manage everything above the last fixed region. Stage 2 left the RAM size (KB, E801h) at 0x9200. */
 #ifndef MW_MM_FIRST_ADDR
-#define MW_MM_FIRST_ADDR 0x00900000u
+#define MW_MM_FIRST_ADDR 0x00A00000u    /* right after the kernel (memmap.h MW_KERNEL_END) */
 #endif
 static int mm_init_boot(void) {
     u32 total_kb = *(volatile u32 *)0x9200;

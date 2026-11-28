@@ -69,7 +69,7 @@ static int ic16_ready(int idx) {
 
 /* One source pixel over the backbuffer pixel at (px,py): straight alpha, same rules as blit_icon32() in ui/icons.h. */
 static inline void ic16_plot(int px, int py, u32 rgb, u32 a) {
-    if (a == 0 || px < 0 || py < 0 || px >= VGA_WIDTH || py >= VGA_HEIGHT) return;
+    if (a == 0 || px < bb_cx0 || py < bb_cy0 || px >= bb_cx1 || py >= bb_cy1 || px < 0 || py < 0 || px >= VGA_WIDTH || py >= VGA_HEIGHT) return;
     u32 *dst = &backbuf[py * VGA_WIDTH + px];
     if (a >= 255) { *dst = rgb & 0x00FFFFFFu; return; }
     u32 d = *dst;

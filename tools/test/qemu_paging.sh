@@ -20,7 +20,7 @@ check() {      # key  expected-text
 }
 check 1 "PAGE FAULT AT 00000000"
 check 2 "PAGE FAULT AT 00000000"
-check 3 "PAGE FAULT AT 00010000"
+check 3 "PAGE FAULT AT 00900000"
 check 4 "DOUBLE FAULT"
 check 5 "DIVIDE ERROR"
 check 6 "INVALID OPCODE"

@@ -54,6 +54,73 @@ static inline void rp_fill(int x, int y, int w, int h, u32 c) {
 }
 
 /* ============================================================
+ * rounded boxes, gradients, rings
+ * ============================================================ */
+static inline u32 rp_c(u32 rgb);
+static inline int rp_isqrt(int v) { int r = 0; while ((r + 1) * (r + 1) <= v) r++; return r; }
+/* how far in from the box's left/right edge a corner of radius r cuts row j (0 = the row on the very edge) */
+static inline int rp_inset(int r, int j) {
+    if (j >= r || r <= 0) return 0;
+    int dy = 2 * (r - j) - 1;
+    int dx2 = 4 * r * r - dy * dy;
+    return r - (rp_isqrt(dx2) + 1) / 2;
+}
+static inline u32 rp_lerp(u32 a, u32 b, int num, int den) {
+    if (den <= 0) return a;
+    int ar = (a >> 16) & 255, ag = (a >> 8) & 255, ab = a & 255, br = (b >> 16) & 255, bg = (b >> 8) & 255, bb = b & 255;
+    return (u32)((ar + (br - ar) * num / den) << 16 | (ag + (bg - ag) * num / den) << 8 | (ab + (bb - ab) * num / den));
+}
+static inline int rp_rad(int r, int w, int h) { int m = (w < h ? w : h) / 2; return r > m ? m : r; }
+
+/* a filled box with rounded corners; c2 != NOCOLOR with grad = a gradient from c to c2 (1 down, 2 across) */
+static void rp_rbox(int x, int y, int w, int h, int r, u32 c, u32 c2, int grad) {
+    if (w <= 0 || h <= 0) return;
+    r = rp_rad(r, w, h);
+    if (grad == RF_GRAD_H) {                                   /* across: vertical bands, square (the corners would need a backdrop) */
+        int bands = w < 96 ? w : 96;
+        for (int i = 0; i < bands; i++) {
+            int x0 = x + w * i / bands, x1 = x + w * (i + 1) / bands;
+            rp_fill(x0, y, x1 - x0, h, rp_c(rp_lerp(c, c2, i, bands > 1 ? bands - 1 : 1)));
+        }
+        return;
+    }
+    if (grad == RF_GRAD_V) {
+        int y0 = y < rc_y0 ? rc_y0 : y, y1 = y + h > rc_y1 ? rc_y1 : y + h;
+        for (int j = y0 - y; j < y1 - y; j++) {
+            int ins = j < r ? rp_inset(r, j) : (h - 1 - j < r ? rp_inset(r, h - 1 - j) : 0);
+            rp_fill(x + ins, y + j, w - 2 * ins, 1, rp_c(rp_lerp(c, c2, j, h > 1 ? h - 1 : 1)));
+        }
+        return;
+    }
+    if (r <= 0) { rp_fill(x, y, w, h, rp_c(c)); return; }
+    for (int j = 0; j < r; j++) {                              /* top and bottom corner rows */
+        int ins = rp_inset(r, j);
+        rp_fill(x + ins, y + j, w - 2 * ins, 1, rp_c(c));
+        rp_fill(x + ins, y + h - 1 - j, w - 2 * ins, 1, rp_c(c));
+    }
+    rp_fill(x, y + r, w, h - 2 * r, rp_c(c));
+}
+/* a rounded border: the ring between the outer rounded box and the same box shrunk by bw */
+static void rp_ring(int x, int y, int w, int h, int r, int bw, u32 c) {
+    if (w <= 0 || h <= 0 || bw <= 0) return;
+    r = rp_rad(r, w, h);
+    int ir = r > bw ? r - bw : 0;
+    int y0 = y < rc_y0 ? rc_y0 : y, y1 = y + h > rc_y1 ? rc_y1 : y + h;
+    for (int j = y0 - y; j < y1 - y; j++) {
+        int jj = j < r ? j : (h - 1 - j < r ? h - 1 - j : r);
+        int oi = jj < r ? rp_inset(r, jj) : 0;
+        if (j < bw || j >= h - bw) { rp_fill(x + oi, y + j, w - 2 * oi, 1, rp_c(c)); continue; }
+        int ij = j - bw, ih = h - 2 * bw;
+        int ii = ij < ir ? rp_inset(ir, ij) : (ih - 1 - ij < ir ? rp_inset(ir, ih - 1 - ij) : 0);
+        int lx = x + oi, rx = x + w - oi;                      /* outer span */
+        int ilx = x + bw + ii, irx = x + w - bw - ii;          /* inner (hole) span */
+        if (ilx > irx) ilx = irx = (lx + rx) / 2;
+        rp_fill(lx, y + j, ilx - lx, 1, rp_c(c));
+        rp_fill(irx, y + j, rx - irx, 1, rp_c(c));
+    }
+}
+
+/* ============================================================
  * glyphs
  * ============================================================ */
 static inline const u16 *rp_ko_glyph(int cp) {
@@ -65,16 +132,19 @@ static inline const u16 *rp_ko_glyph(int cp) {
 /* One glyph at (x,y), `cell` pixels square. cell == 11 is the font's native size; anything else is
  * nearest-neighbour scaled. bold: every set pixel is repeated one to the right. italic: rows are
  * sheared right as they go up (a quarter of the cell at the very top). */
+static int rp_extra = 0;     /* descender rows under the cell for the glyph being drawn (rp_glyph_latin sets it; Hangul has none) */
 static void rp_glyph(int x, int y, const u16 *g, int cell, int bold, int italic, u32 col) {
     if (!g) {                                              /* unknown character: the project's traditional hollow box */
         for (int i = 0; i < cell - 1; i++) { rp_px(x + i, y, col); rp_px(x + i, y + cell - 2, col); rp_px(x, y + i, col); rp_px(x + cell - 2, y + i, col); }
         return;
     }
-    if (y >= rc_y1 || y + cell <= rc_y0 || x >= rc_x1 || x + cell + cell / 4 + 1 <= rc_x0) return;
-    for (int dy = 0; dy < cell; dy++) {
+    int extra = rp_extra ? (cell == 11 ? rp_extra : (rp_extra * cell + 5) / 11) : 0;        /* the descender rows, scaled like the cell */
+    if (extra < 1 && rp_extra) extra = 1;
+    if (y >= rc_y1 || y + cell + extra <= rc_y0 || x >= rc_x1 || x + cell + cell / 4 + 1 <= rc_x0) return;
+    for (int dy = 0; dy < cell + extra; dy++) {
         int py = y + dy;
         if (py < rc_y0 || py >= rc_y1) continue;
-        u16 bits = g[cell == 11 ? dy : (dy * 11) / cell];
+        u16 bits = g[dy < cell ? (cell == 11 ? dy : (dy * 11) / cell) : 11 + ((dy - cell) * rp_extra) / extra];
         if (!bits) continue;
         int sh = italic ? ((cell - 1 - dy) * (cell / 4 + 1)) / cell : 0;
         for (int dx = 0; dx < cell; dx++) {
@@ -87,20 +157,25 @@ static void rp_glyph(int x, int y, const u16 *g, int cell, int bold, int italic,
     }
 }
 
+static void rp_glyph_latin(int x, int y, const u16 *g, int cell, int bold, int italic, u32 col) {
+    rp_extra = FONT_LATIN_DESC; rp_glyph(x, y, g, cell, bold, italic, col); rp_extra = 0;
+}
 static inline const u16 *rp_latin(u8 c) {
     if (c < FONT_LATIN_FIRST_CP || c >= FONT_LATIN_FIRST_CP + FONT_LATIN_COUNT) c = '?';
     return font_latin[c - FONT_LATIN_FIRST_CP];
 }
 
-/* One text run (already positioned): collapses whitespace the same way layout measured it. */
+/* One text run (already positioned): collapses whitespace the same way layout measured it. Kerned (rd_kern, not for pre runs): every letter
+ * is painted with its ink starting at the pen and the pen moves by txt_adv() -- exactly the widths txt_wk()/txt_space() gave the layout. */
 static void rp_text_run(int sx, int sy, const u8 *p, u32 n, int cell, int lh, u8 flags, u32 col, int width) {
     int gy = sy + (lh - cell) / 2, x = sx, prev_sp = 1;
     int pre = flags & TF_PRE, bold = (flags & TF_BOLD) != 0, ital = (flags & TF_ITALIC) != 0;
+    int kern = TXT_KERNED(flags), spw = kern ? txt_space(cell) : cell;
     for (u32 i = 0; i < n; ) {
         u8 b = p[i];
         if (!pre && dom_is_ws(b)) {
             while (i < n && dom_is_ws(p[i])) i++;
-            x += cell; prev_sp = 1; continue;
+            x += spw; prev_sp = 1; continue;
         }
         if (b >= 0xE0) {
             int cp = ((b & 0x0F) << 12) | ((p[i + 1] & 0x3F) << 6) | (p[i + 2] & 0x3F);
@@ -109,12 +184,23 @@ static void rp_text_run(int sx, int sy, const u8 *p, u32 n, int cell, int lh, u8
             x += cell; prev_sp = 0; continue;
         }
         i++;
-        if (b == 0x01 || b == ' ' || (pre && dom_is_ws(b))) { x += cell; prev_sp = 1; continue; }
+        if (b == 0x01 || b == ' ' || (pre && dom_is_ws(b))) { x += (b == 0x01 || pre) ? cell : spw; prev_sp = 1; continue; }
         if (flags & TF_UPPER) { if (b >= 'a' && b <= 'z') b = (u8)(b - 32); }
         else if (flags & TF_LOWER) { if (b >= 'A' && b <= 'Z') b = (u8)(b + 32); }
         else if ((flags & TF_CAP) && prev_sp) { if (b >= 'a' && b <= 'z') b = (u8)(b - 32); }
-        rp_glyph(x, gy, rp_latin(b), cell, bold, ital, col);
-        x += cell; prev_sp = 0;
+        if (kern) {
+            const u16 *kg = wk_glyph((char)b);
+            int off = 0;
+            if (kg) { int l = fkx_ink_l(kg, WK_CELL); off = txt_scale(fkx_pad(kg, WK_CELL) - (l == 99 ? 0 : l), cell); }   /* the ink starts at the pen */
+            rp_glyph_latin(x + off, gy, rp_latin(b), cell, bold, ital, col);
+            u8 nb = 0;
+            if (i < n && p[i] < 0x80) { nb = p[i]; if (flags & TF_UPPER) { if (nb >= 'a' && nb <= 'z') nb = (u8)(nb - 32); } else if (flags & TF_LOWER) { if (nb >= 'A' && nb <= 'Z') nb = (u8)(nb + 32); } }
+            x += txt_adv(b, nb, cell, bold);
+        } else {
+            rp_glyph_latin(x, gy, rp_latin(b), cell, bold, ital, col);
+            x += cell;
+        }
+        prev_sp = 0;
     }
     int th = cell >= 33 ? 2 : 1;
     if (flags & TF_UNDER) rp_fill(sx, gy + (cell * 10) / 11, width, th, col);
@@ -132,7 +218,7 @@ static int rp_string(int x, int y, const u8 *s, u32 n, int cell, u32 col, int ma
             rp_glyph(x + cells * cell, y, mask_chars ? rp_latin('*') : rp_ko_glyph(cp), cell, 0, 0, col);
         } else {
             i++;
-            if (b != 0x01 && b != ' ') rp_glyph(x + cells * cell, y, rp_latin(mask_chars ? '*' : b), cell, 0, 0, col);
+            if (b != 0x01 && b != ' ') rp_glyph_latin(x + cells * cell, y, rp_latin(mask_chars ? '*' : b), cell, 0, 0, col);
         }
     }
     return cells;
@@ -299,6 +385,27 @@ static void rp_bullet(int x, int y, int cell, int kind, u32 col) {
     }
 }
 
+/* a decoded picture scaled (nearest, or a small box average when shrinking) into the w*h rectangle at (x,y), cut by the clip */
+static void rp_picture(int x, int y, int w, int h, const img_t *im) {
+    if (w <= 0 || h <= 0 || !im->px) return;
+    int x0 = x > rc_x0 ? x : rc_x0, y0 = y > rc_y0 ? y : rc_y0, x1 = x + w < rc_x1 ? x + w : rc_x1, y1 = y + h < rc_y1 ? y + h : rc_y1;
+    for (int py = y0; py < y1; py++) {
+        u32 sy0 = (u32)(py - y) * im->h / (u32)h, sy1 = (u32)(py - y + 1) * im->h / (u32)h;
+        if (sy1 <= sy0) sy1 = sy0 + 1;
+        if (sy1 - sy0 > 4) sy1 = sy0 + 4;
+        for (int px = x0; px < x1; px++) {
+            u32 sx0 = (u32)(px - x) * im->w / (u32)w, sx1 = (u32)(px - x + 1) * im->w / (u32)w;
+            if (sx1 <= sx0) sx1 = sx0 + 1;
+            if (sx1 - sx0 > 4) sx1 = sx0 + 4;
+            u32 r = 0, g = 0, b = 0, cnt = 0;
+            for (u32 yy = sy0; yy < sy1 && yy < im->h; yy++) for (u32 xx = sx0; xx < sx1 && xx < im->w; xx++) {
+                u32 c = im->px[yy * im->w + xx]; r += c >> 16 & 255; g += c >> 8 & 255; b += c & 255; cnt++;
+            }
+            if (cnt) RD_PUTPIXEL(px, py, rp_c((r / cnt) << 16 | (g / cnt) << 8 | (b / cnt)));
+        }
+    }
+}
+
 static void rp_push_clip(int x, int y, int w, int h, int *sv) {
     sv[0] = rc_x0; sv[1] = rc_y0; sv[2] = rc_x1; sv[3] = rc_y1;
     if (x > rc_x0) rc_x0 = x;
@@ -389,13 +496,18 @@ static void rp_control(const rd_item_t *it, int sx, int sy) {
 static void rp_item(const rd_item_t *it, int ox, int oy) {
     int sx = ox + it->x, sy = oy + it->y;
     switch (it->kind) {
-        case DL_RECT: rp_fill(sx, sy, it->w, it->h, rp_c(it->color)); break;
+        case DL_RECT:
+            if (it->aux || it->flags) rp_rbox(sx, sy, it->w, it->h, it->aux, it->color, it->color2, it->flags & (RF_GRAD_V | RF_GRAD_H));
+            else rp_fill(sx, sy, it->w, it->h, rp_c(it->color));
+            break;
+        case DL_RING: rp_ring(sx, sy, it->w, it->h, it->aux, it->cell, it->color); break;
         case DL_TEXT:
             if (it->color2 != CSS_NOCOLOR) rp_fill(sx, sy, it->w, it->h, rp_c(it->color2));
             rp_text_run(sx, sy, RD_POOL + it->off, it->len, it->cell, it->h, it->flags, rp_c(it->color), it->w);
             break;
         case DL_BULLET: rp_bullet(sx, sy, it->cell ? it->cell : it->w, it->aux, rp_c(it->color)); break;
-        case DL_IMG: {
+        case DL_IMG: if (it->aux) { rp_picture(sx, sy, it->w, it->h, &img_cache[it->aux - 1].im); break; }
+        {
             int sv[4];
             rp_fill(sx, sy, it->w, it->h, rp_c(0xF4F4F4));
             rp_fill(sx, sy, it->w, 1, rp_c(0xB0B0B0)); rp_fill(sx, sy + it->h - 1, it->w, 1, rp_c(0xB0B0B0));
@@ -414,9 +526,15 @@ static void rd_paint(int vx, int vy, int vw, int vh, int scroll_y) {
     rc_x0 = vx; rc_y0 = vy; rc_x1 = vx + vw; rc_y1 = vy + vh;
     RD_FILLRECT(vx, vy, vw, vh, rp_c(L.canvas_bg));
     int ox = vx, oy = vy - scroll_y;
+    int clip_sv[8][4]; int clip_d = 0;                           /* overflow: hidden regions (kept balanced even when an item is culled) */
     for (u32 i = 0; i < L.n; i++) {
         const rd_item_t *it = &RD_ITEMS[i];
         if (it->kind == DL_NONE) continue;
+        if (it->kind == DL_CLIP) {
+            if (clip_d < 8) { rp_push_clip(ox + it->x, oy + it->y, it->w, it->h, clip_sv[clip_d]); }
+            clip_d++; continue;
+        }
+        if (it->kind == DL_CLIP_END) { if (clip_d > 0) { clip_d--; if (clip_d < 8) rp_pop_clip(clip_sv[clip_d]); } continue; }
         int sy = oy + it->y;
         if (sy >= vy + vh || sy + it->h <= vy) continue;
         int sx = ox + it->x;
@@ -562,10 +680,11 @@ static inline void rd_after_parse(void) {
     rd_state_reset();
     rd_laid_w = -1;
 }
-static inline void rd_load_html(const u8 *h, u32 len) { dom_parse(h, len); rd_after_parse(); }
+static inline void rd_load_html(const u8 *h, u32 len) { img_cache_flush(); dom_parse(h, len); rd_after_parse(); }
 
 /* plain text: one <pre> that wraps */
 static inline void rd_load_plain(const u8 *h, u32 len) {
+    img_cache_flush();
     dom_reset();
     dom_enter_body();
     u32 af = dom_attr_count;
@@ -600,7 +719,7 @@ static inline void rd_load_message(const char *title, const char *l1, const char
 
 /* (Re)lays the page out if the width changed or `force`. Returns the document height in pixels. */
 static inline int rd_relayout(int vw, int vh, int force) {
-    if (!force && vw == rd_laid_w && vh == rd_laid_h) return L.doc_h;
+    if (!force && vw == rd_laid_w && vh == rd_laid_h && rd_kern == (u8)(font_kerning != 0)) return L.doc_h;     /* (Settings > Text > Kerning flipped: lay out again) */
     rd_laid_w = vw; rd_laid_h = vh;
     return rd_layout(vw, vh);
 }

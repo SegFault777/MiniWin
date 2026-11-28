@@ -40,13 +40,16 @@ if [ "$NO_DEMOS" != "1" ]; then
     python3 tools/install_mwp.py "$IMG" 0 GREETER.MWP build/greeter.mwp
 
     # The SDK's example programs (sdk/examples): they show the version-2 API and double as a smoke test of it on every build.
-    for ex in hello:HELLO browse:BROWSE paint:PAINT minicalc:MINICALC crash:CRASHTST; do
+    for ex in hello:HELLO browse:BROWSE paint:PAINT minicalc:MINICALC tetris:TETRIS mines:MINES crash:CRASHTST ring3:RING3; do
         src="${ex%%:*}"; name="${ex##*:}"
         tools/build_mwp.sh "sdk/examples/$src.c"
         python3 tools/install_mwp.py "$IMG" 0 "$name.MWP" "build/$src.mwp"
     done
 fi
 python3 tools/install_icons.py "$IMG" third_party/icon-bundle
+# The FULL font pack (Galmuri11, 7, 9, 14, 11 Bold) goes into the main image -> the ISO and the hard-disk image; the floppy copy above
+# was taken before this and keeps build.sh's minimal pack (Galmuri11 only).
+python3 tools/install_fontpack.py "$IMG" third_party/galmuri-font/fontpack-full.bin
 if [ "$NO_DEMOS" = "1" ]; then echo "install_all: icon catalog written to $IMG (demos left out)"; else echo "install_all: GREETER.MWP + the SDK examples + icon catalog written to $IMG"; fi
 # $FLOPPY (above) is what VMware / VirtualBox want when the image is attached as a floppy (the BIOS then boots it as drive 00h; the
 # loader reads it by CHS and the kernel's floppy driver, kernel/fdc.h, keeps using it).

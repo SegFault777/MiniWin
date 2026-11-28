@@ -46,7 +46,7 @@
 #define ICONI_X           (VGA_WIDTH - ICON_SLOT_W - ICON_X)
 #define ICONI_Y           (DESK_BOTTOM_Y - ICON_H)
 #define DESK_BUILTIN_COUNT 5                                   /* NOTEPAD, SETTING, WEB, TERMINAL, MINIFILES */
-#define ICON_H   (ICON_GLYPH_H + 4 + 11 + 1 + 11)   /* glyph + gap + two label lines */
+#define ICON_H   (ICON_GLYPH_H + 4 + FONT_CELL + 1 + FONT_CELL)   /* glyph + gap + two label lines of the system font (59 with the 11-pixel face) */
 
 /* ------------------------------------------------------------
  * Icon cache: the 32x32 bitmap icons installed on disk by
@@ -75,7 +75,7 @@ static const char *const icon_cache_names[ICONC_COUNT] = { "NOTEPAD", "SETTING",
 static u8  icon_cache_ok[ICONC_COUNT];
 
 static void icon_cache_init(void) {
-    static u8 raw[ICON_32_BYTES];
+    u8 *raw = (u8 *)MW_BSSX_ICONRAW;                 /* (evicted from .bss: memmap.h) */
     for (int i = 0; i < ICONC_COUNT; i++) {
         icon_cache_ok[i] = 0;
         int slot = icon_find_by_name(icon_cache_names[i]);
@@ -97,10 +97,10 @@ static void icon_cache_init(void) {
 static void blit_rgba32(int x, int y, const u32 *src) {
     for (int j = 0; j < 32; j++) {
         int py = y + j;
-        if (py < 0 || py >= VGA_HEIGHT) continue;
+        if (py < bb_cy0 || py >= bb_cy1 || py < 0 || py >= VGA_HEIGHT) continue;
         for (int i = 0; i < 32; i++) {
             int px = x + i;
-            if (px < 0 || px >= VGA_WIDTH) continue;
+            if (px < bb_cx0 || px >= bb_cx1 || px < 0 || px >= VGA_WIDTH) continue;
             u32 p = src[j * 32 + i];
             u32 a = p >> 24;
             if (a == 0) continue;

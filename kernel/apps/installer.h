@@ -38,7 +38,7 @@ typedef struct {
     char why[72];         /* when !ok: the reason */
 } ins_row_t;
 
-static ins_row_t   ins_rows[INS_MAX_ROWS];
+static ins_row_t  *ins_rows;                 /* INS_MAX_ROWS rows, on the heap (sys/boot.h boot_heap_init) */
 static int         ins_nrows, ins_page, ins_sel, ins_top, ins_prev_down, ins_quit;
 static st_target_t ins_t;
 static char        ins_info[7][64];        /* the confirm page's facts */
@@ -256,8 +256,9 @@ static void ins_page_confirm(int mx, int my, int down, int click, int k) {
 static void ins_page_run(int mx, int my, int down, int click) {
     int cw = ins_cw(), ch = ins_ch();
     int ph = inst_active() ? inst_step(24) : inst.phase;
-    if (ph == INST_PHASE_DONE) { ins_page = INS_DONE; return; }
-    if (ph == INST_PHASE_FAILED) { ins_page = INS_FAIL; return; }
+    if (ph == INST_PHASE_DONE) { ins_page = INS_DONE; pw.cursor = MW_CURSOR_ARROW; return; }
+    if (ph == INST_PHASE_FAILED) { ins_page = INS_FAIL; pw.cursor = MW_CURSOR_ARROW; return; }
+    pw.cursor = MW_CURSOR_WAIT_ARROW;                       /* working: the arrow with an hourglass over this window */
     ins_header("Installing");
     int y = ins_wrap(14, 40, cw - 28, "Installing MiniWin. Do not turn the computer off and do not close this window.", TH_TEXT);
     u32 pct = inst_percent();
@@ -326,6 +327,7 @@ static void installer_main(void) {
 /* Opens the installer window; 0, or a sentence saying why not (the desktop shows it on the status line). */
 static const char *installer_open(void) {
     if (!live_boot) return "The installer is only on the live disc.";
+    if (!ins_rows) return "Not enough memory to start it.";
     return pw_launch_fn(installer_main, "INSTALL MINIWIN", IC_INSTALL);
 }
 

@@ -37,7 +37,7 @@
  * and a GUI to keep responsive can't afford anything that does.
  * ============================================================ */
 
-#define HTTP_PATH_MAX 320   /* request path incl. query string: a search URL runs well past the old 128 */
+#define HTTP_PATH_MAX 1024  /* request path incl. query string: a search URL runs well past the old 128 */
 
 typedef enum {
     HTTP_IDLE = 0,

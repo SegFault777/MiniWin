@@ -32,7 +32,7 @@ static inline int live_read_block(int d, u32 block, u8 *out) {       /* one 2048
 
 /* The El Torito boot image of the disc in optical drive `d`: its first 2048-byte block, or 0 when there is none. */
 static u32 live_find_image(int d) {
-    static u8 blk[2048];
+    u8 *blk = (u8 *)MW_BSSX_LIVEBLK;                                 /* 2048 bytes, evicted from .bss (memmap.h) */
     if (!live_read_block(d, 17, blk)) return 0;                      /* the Boot Record Volume Descriptor is always block 17 */
     static const char sig[] = "EL TORITO SPECIFICATION";
     if (blk[0] != 0 || blk[1] != 'C' || blk[2] != 'D' || blk[3] != '0' || blk[4] != '0' || blk[5] != '1') return 0;

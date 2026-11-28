@@ -2,6 +2,9 @@
 #ifndef LAYOUT_H
 #define LAYOUT_H
 #include "css.h"
+#include "img.h"
+#include "font_latin_data.h"      /* the built-in 11-pixel Latin table the page is painted from ... */
+#include "font_kern.h"             /* ... and the kerning arithmetic that measures it (shared with font.h) */
 
 /* ============================================================
  * layout.h -- the back half of MiniWeb's HTML5 engine: a styled tree
@@ -47,7 +50,11 @@
 #define RD_SCRATCH ((u8 *)MW_RD_SCRATCH_ADDR)
 #endif
 
-enum { DL_NONE = 0, DL_RECT, DL_TEXT, DL_BULLET, DL_IMG, DL_CTL };
+enum { DL_NONE = 0, DL_RECT, DL_TEXT, DL_BULLET, DL_IMG, DL_CTL, DL_RING, DL_CLIP, DL_CLIP_END };   /* DL_CLIP: x,y,w,h = clip rectangle until the matching DL_CLIP_END (overflow: hidden) */
+/* DL_RECT extras: aux = corner radius in px (255 = as round as it goes), flags = RF_GRAD_V / RF_GRAD_H with color2 the end colour.
+ * DL_RING: a rounded border -- aux = radius, cell = border width, color = border colour, x/y/w/h = the border box. */
+#define RF_GRAD_V 1
+#define RF_GRAD_H 2
 #define TF_BOLD    1
 #define TF_ITALIC  2
 #define TF_UNDER   4
@@ -117,9 +124,21 @@ static inline u32 col_dark(u32 c) { u32 r = (c >> 16) & 255, g = (c >> 8) & 255,
  * slots are reserved up front (kind 0 = painter ignores them) and filled in once the height is known. */
 typedef struct { int base, n; } dl_box_t;
 static inline int st_has_border(const css_style_t *st) { return st->bw[0] || st->bw[1] || st->bw[2] || st->bw[3]; }
+/* a border that can be drawn as one rounded ring: all four sides alike */
+static inline int st_border_uniform(const css_style_t *st) {
+    return st->bw[0] == st->bw[1] && st->bw[1] == st->bw[2] && st->bw[2] == st->bw[3] &&
+           st->bcolor[0] == st->bcolor[1] && st->bcolor[1] == st->bcolor[2] && st->bcolor[2] == st->bcolor[3] &&
+           st->bstyle[0] == st->bstyle[1] && st->bstyle[1] == st->bstyle[2] && st->bstyle[2] == st->bstyle[3] &&
+           (st->bstyle[0] == BS_SOLID || st->bstyle[0] == BS_DASHED || st->bstyle[0] == BS_DOTTED || st->bstyle[0] == BS_DOUBLE);
+}
+static inline int st_radius(const css_style_t *st) {         /* the radius that can actually be drawn: only with no border or an even one */
+    if (!st->radius) return 0;
+    return (!st_has_border(st) || st_border_uniform(st)) ? st->radius : 0;
+}
+static inline int st_shadow_slots(const css_style_t *st) { return st->sh_color == CSS_NOCOLOR ? 0 : (st->sh_blur ? 2 : 1); }
 static inline dl_box_t dl_box_reserve(const css_style_t *st) {
     dl_box_t b; b.base = (int)L.n; b.n = 0;
-    int want = (st->bg != CSS_NOCOLOR ? 1 : 0);
+    int want = st_shadow_slots(st) + (st->bg != CSS_NOCOLOR ? 1 : 0);
     for (int i = 0; i < 4; i++) if (st->bw[i]) want++;
     for (int i = 0; i < want; i++) { rd_item_t *it = dl_new(); it->kind = DL_NONE; }
     b.n = want;
@@ -128,11 +147,30 @@ static inline dl_box_t dl_box_reserve(const css_style_t *st) {
 /* skip_mask: bit i set = don't draw side i (T,R,B,L) -- used by collapsed table borders */
 static inline void dl_box_fill(dl_box_t b, int x, int y, int w, int h, const css_style_t *st, int skip_mask) {
     if (b.n == 0 || L.full || b.base + b.n > (int)L.n) return;
-    int k = b.base;
+    int k = b.base, rad = skip_mask ? 0 : st_radius(st);
     #define SLOT(X, Y, W, H, C) do { if (k < b.base + b.n) { rd_item_t *it = &RD_ITEMS[k++]; if ((W) > 0 && (H) > 0) { it->kind = DL_RECT; it->x = (short)(X); \
         it->y = (Y); it->w = (short)(W); it->h = (short)(H); it->color = (C); it->ref = L.link; } } } while (0)
-    if (st->bg != CSS_NOCOLOR) SLOT(x, y, w, h, st->bg);
+    int ns = st_shadow_slots(st);
+    if (ns == 2) {                                               /* soft edge: a wider, paler copy under the solid one */
+        int e = (st->sh_blur < 12 ? st->sh_blur : 12) / 2 + 1;
+        SLOT(x + st->sh_dx - e, y + st->sh_dy - e, w + 2 * e, h + 2 * e, css_mix(st->sh_color, st->backdrop, 110));
+        RD_ITEMS[k - 1].aux = (u8)(rad ? (rad > 250 ? 255 : rad + e) : 0);
+    }
+    if (ns) { SLOT(x + st->sh_dx, y + st->sh_dy, w, h, st->sh_color); RD_ITEMS[k - 1].aux = (u8)rad; }
+    if (st->bg != CSS_NOCOLOR) {
+        SLOT(x, y, w, h, st->bg);
+        rd_item_t *bi = &RD_ITEMS[k - 1];
+        bi->aux = (u8)rad;
+        if (st->grad) { bi->flags = (u8)(st->grad == 2 ? RF_GRAD_H : RF_GRAD_V); bi->color2 = st->bg2; }
+    }
     int bt = st->bw[0], br = st->bw[1], bb = st->bw[2], bl = st->bw[3];
+    if (rad && (bt | br | bb | bl) && !skip_mask) {              /* one rounded ring in the first border slot, the rest stay empty */
+        if (k < b.base + b.n) {
+            rd_item_t *it = &RD_ITEMS[k]; it->kind = DL_RING; it->x = (short)x; it->y = y; it->w = (short)w; it->h = (short)h;
+            it->color = st->bcolor[0]; it->aux = (u8)rad; it->cell = st->bw[0]; it->ref = L.link;
+        }
+        return;
+    }
     u32 c[4];
     for (int i = 0; i < 4; i++) {
         u32 base = st->bcolor[i];
@@ -179,6 +217,60 @@ static inline u32 txt_cells(const u8 *t, u32 n) {
     return c;
 }
 
+/* ---- kerned text (1.1-alpha-14) ----
+ * Page text is laid out and drawn with the same kerned advances as the rest of the UI (font_adv() + font_kern(), scaled to the run's cell
+ * size) instead of one full cell per letter. ONE rule serves layout (word widths, the space between words, breaking an over-long word,
+ * merging neighbouring words, intrinsic widths) and drawing (rp_text_run), so what is measured is exactly what is painted.
+ * White-space: pre / pre-wrap runs (code blocks, ASCII tables) stay on the fixed cell grid so their columns still line up, and so do
+ * Hangul (a full cell) and form controls. rd_kern is the Kerning setting AS IT WAS when the page was laid out (rd_layout() takes it), so
+ * flipping Settings > Text > Kerning re-lays the page out and a stale layout can never be drawn with the other rule. */
+static u8 rd_kern = 1;
+#define TXT_KERNED(flags) (rd_kern && !((flags) & TF_PRE))
+#define WK_CELL 11                                           /* the engine always paints from the built-in 11-pixel table (rp_latin) */
+static inline const u16 *wk_glyph(char c) {
+    int i = (int)(unsigned char)c - FONT_LATIN_FIRST_CP;
+    return (i < 0 || i >= FONT_LATIN_COUNT) ? 0 : font_latin[i];
+}
+static inline int txt_scale(int v, int cell) {              /* v pixels of the 11-px font at `cell` (signed: a kern is negative) */
+    if (cell == WK_CELL) return v;
+    return v < 0 ? -((-v * cell + WK_CELL / 2) / WK_CELL) : (v * cell + WK_CELL / 2) / WK_CELL;
+}
+/* the letter the renderer will actually paint for source byte b (text-transform) */
+static inline u8 txt_xf(u8 b, u8 flags, int first) {
+    if (flags & TF_UPPER) { if (b >= 'a' && b <= 'z') b = (u8)(b - 32); }
+    else if (flags & TF_LOWER) { if (b >= 'A' && b <= 'Z') b = (u8)(b + 32); }
+    else if ((flags & TF_CAP) && first) { if (b >= 'a' && b <= 'z') b = (u8)(b - 32); }
+    return b;
+}
+/* how far the pen moves after painting letter c when the next painted letter is nxt (0 = none / not a letter) */
+static inline int txt_adv(u8 c, u8 nxt, int cell, int bold) {
+    int a = fkx_adv(wk_glyph((char)c), (char)c, WK_CELL);
+    if (nxt) a += fkx_kern(wk_glyph((char)c), wk_glyph((char)nxt), WK_CELL);
+    return txt_scale(a, cell) + (bold ? 1 : 0);              /* bold repeats every pixel one to the right: keep the gap */
+}
+static inline int txt_space(int cell) { return txt_scale(fkx_adv(wk_glyph(' '), ' ', WK_CELL), cell); }
+/* the width of one word t[0..n) (no whitespace inside) painted kerned */
+static int txt_wk(const u8 *t, u32 n, int cell, u8 flags) {
+    int w = 0, bold = (flags & TF_BOLD) != 0, first = 1;
+    for (u32 i = 0; i < n; ) {
+        u8 b = t[i];
+        if (b >= 0xE0) { w += cell; i += 3; first = 0; continue; }
+        if (b == 0x01) { w += cell; i++; first = 0; continue; }
+        u8 nxt = (i + 1 < n && t[i + 1] < 0x80) ? txt_xf(t[i + 1], flags, 0) : 0;
+        w += txt_adv(txt_xf(b, flags, first), nxt, cell, bold);
+        i++; first = 0;
+    }
+    return w;
+}
+/* the text flags a style implies (for the intrinsic-width pass, which has no txt_ctx_t) */
+static inline u8 st_tflags(const css_style_t *st) {
+    u8 f = 0;
+    if (st->flags & SF_BOLD) f |= TF_BOLD;
+    if (st->text_transform == TT_UPPER) f |= TF_UPPER; else if (st->text_transform == TT_LOWER) f |= TF_LOWER; else if (st->text_transform == TT_CAP) f |= TF_CAP;
+    if (st->white_space == WS_PRE || st->white_space == WS_PRE_WRAP) f |= TF_PRE;
+    return f;
+}
+
 /* ============================================================
  * the line builder
  * ============================================================ */
@@ -218,12 +310,12 @@ static inline int lb_compact(int from, int to) {
             rd_item_t *pv = &RD_ITEMS[w - 1];
             if (pv->kind == DL_TEXT && pv->y == it->y && pv->cell == it->cell && pv->flags == it->flags && pv->color == it->color &&
                 pv->color2 == it->color2 && pv->ref == it->ref && pv->h == it->h && !(it->flags & TF_PRE) &&
-                it->x == pv->x + pv->w + pv->cell && it->off >= pv->off + pv->len) {
+                it->x == pv->x + pv->w + (TXT_KERNED(pv->flags) ? txt_space(pv->cell) : pv->cell) && it->off >= pv->off + pv->len) {
                 int ok = 1;                                       /* only whitespace may sit between the two words in the pool */
                 for (u32 q = pv->off + pv->len; q < it->off; q++) if (!dom_is_ws(RD_POOL[q])) { ok = 0; break; }
                 if (ok && (u32)(it->off + it->len - pv->off) < 65535) {
                     pv->len = (u16)(it->off + it->len - pv->off);
-                    pv->w = (short)(pv->w + pv->cell + it->w);
+                    pv->w = (short)(pv->w + (TXT_KERNED(pv->flags) ? txt_space(pv->cell) : pv->cell) + it->w);
                     continue;
                 }
             }
@@ -396,6 +488,13 @@ static inline int lay_attr_int(u32 node, u32 id, int dflt) {
     if (v && css_num(v, l, &x) && x > 0) return x / 100;
     return dflt;
 }
+/* a numeric attribute x100 (progress/meter), or dflt when absent or not a number */
+static inline int lay_attr_num100(u32 node, u32 id, int dflt) {
+    u32 l; const u8 *v = dom_attr(node, id, &l);
+    int x;
+    if (v && css_num(v, l, &x)) return x;
+    return dflt;
+}
 /* text of an element's descendants, measured in cells (used for <option> labels) */
 static inline u32 lay_text_cells(u32 node) {
     u32 total = 0;
@@ -418,6 +517,13 @@ static inline u32 lay_select_cells(u32 node) {
     return best;
 }
 
+/* cache slot + 1 of the decoded picture of an <img>, or 0 */
+static inline int lay_img_slot(u32 node) {
+    u32 sl; const u8 *src = dom_attr(node, AT_SRC, &sl);
+    if (!src) return 0;
+    return img_for_src((u32)(src - RD_POOL), src, sl);
+}
+
 /* Fills the CONTENT-box size of a replaced element. Returns RK_NONE for ordinary boxes. */
 static inline int lay_replaced_size(u32 node, const css_style_t *st, int avail, int *cw, int *ch, int *ctl) {
     int tag = RD_NODES[node].tag, c = st->cell;
@@ -428,6 +534,14 @@ static inline int lay_replaced_size(u32 node, const css_style_t *st, int avail, 
             rk = RK_IMG;
             if (!css_len_is_auto(st->width)) w = css_len_resolve(st->width, avail);
             if (!css_len_is_auto(st->height) && !st->height.pct) h = st->height.px;
+            { int slot = lay_img_slot(node);                          /* a picture we can decode brings its own size and aspect ratio */
+              if (slot) {
+                  int nw = (int)img_cache[slot - 1].im.w, nh = (int)img_cache[slot - 1].im.h;
+                  if (w < 0 && h < 0) { w = nw; h = nh; }
+                  else if (h < 0) h = imax(1, w * nh / nw);
+                  else if (w < 0) w = imax(1, h * nw / nh);
+                  return (*cw = w, *ch = h, rk);
+              } }
             if (w < 0 && h < 0) {
                 u32 al; const u8 *a = dom_attr(node, AT_ALT, &al);
                 if (a && al) { w = (int)txt_cells(a, al) * c + 6; h = c + 6; } else { w = h = c + 5; }
@@ -478,7 +592,30 @@ static inline void lay_emit_replaced(u32 node, const css_style_t *st, int rk, in
         u32 al; const u8 *a = dom_attr(node, AT_ALT, &al);
         it->kind = DL_IMG; it->x = (short)cx; it->y = cy; it->w = (short)cw; it->h = (short)ch; it->color = st->color; it->cell = st->cell;
         it->off = a ? (u32)(a - RD_POOL) : 0; it->len = (u16)(a ? (al > 255 ? 255 : al) : 0); it->ref = L.link;
+        it->aux = (u8)lay_img_slot(node);                    /* 0 = placeholder box with the alt text */
         if (st->visibility) it->kind = DL_NONE;
+    } else if (rk == RK_EMPTY && (RD_NODES[node].tag == TG_PROGRESS || RD_NODES[node].tag == TG_METER) && !st->visibility) {
+        /* <progress value max> / <meter value min max low high optimum>: the bar's fill, over the box's own background */
+        int is_meter = RD_NODES[node].tag == TG_METER, indet = 0;
+        int mn = is_meter ? lay_attr_num100(node, AT_MIN, 0) : 0, mx = lay_attr_num100(node, AT_MAX, 100);
+        int val = lay_attr_num100(node, AT_VALUE, 0);
+        if (!is_meter && !dom_has_attr(node, AT_VALUE)) indet = 1;
+        if (mx <= mn) mx = mn + 100;
+        if (val < mn) val = mn;
+        if (val > mx) val = mx;
+        int fw = indet ? cw / 3 : (int)((long)cw * (val - mn) / (mx - mn)), fx = indet ? cw / 3 : 0;
+        u32 col = 0x3A7BD5;
+        if (is_meter) {
+            int lo = lay_attr_num100(node, AT_LOW, mn), hi = lay_attr_num100(node, AT_HIGH, mx), opt = lay_attr_num100(node, AT_OPTIMUM, (mn + mx) / 2);
+            int zone = val < lo ? 0 : val > hi ? 2 : 1;                         /* which third the value is in */
+            int ozone = opt < lo ? 0 : opt > hi ? 2 : 1;
+            col = zone == ozone ? 0x2EA043 : (zone == 1 || ozone == 1) ? 0xE5B800 : 0xD13438;
+        }
+        if (fw > 0 && ch > 0) {
+            rd_item_t *it = dl_new();
+            it->kind = DL_RECT; it->x = (short)(cx + fx); it->y = cy; it->w = (short)fw; it->h = (short)ch; it->color = col; it->ref = L.link;
+            if (st->radius) it->aux = (u8)(st->radius > ch / 2 ? ch / 2 : st->radius);
+        }
     } else if (rk == RK_CTL) {
         rd_item_t *it = dl_new();
         it->kind = st->visibility ? DL_NONE : DL_CTL; it->aux = (u8)ctl; it->x = (short)cx; it->y = cy; it->w = (short)cw; it->h = (short)ch;
@@ -510,19 +647,40 @@ static inline void lay_make_ctx(const css_style_t *st, txt_ctx_t *x) {
 
 /* one chunk of text as a fragment */
 static inline void lay_put_text(const txt_ctx_t *x, u32 off, u32 nb, u32 cells, int gap_cells, int may_break) {
-    int w = (int)cells * x->cell;
+    int kern = TXT_KERNED(x->flags);
+    int w = kern ? txt_wk(RD_POOL + off, nb, x->cell, x->flags) : (int)cells * x->cell;
     int i0 = (int)L.n;
     rd_item_t *it = dl_new();
     it->kind = x->visible ? DL_TEXT : DL_NONE; it->w = (short)w; it->h = (short)x->lh; it->len = (u16)nb; it->off = off;
     it->cell = (u8)x->cell; it->flags = x->flags; it->color = x->color; it->color2 = x->bg; it->ref = L.link;
-    lb_add(i0, w, x->lh, x->asc, x->valign, gap_cells * x->cell, may_break, 0);
+    lb_add(i0, w, x->lh, x->asc, x->valign, gap_cells * (kern ? txt_space(x->cell) : x->cell), may_break, 0);
 }
 
 /* a word (or any unbreakable chunk); breaks it by characters if it is wider than the whole line */
 static inline void lay_word(const txt_ctx_t *x, u32 off, u32 nb, u32 cells, int gap_cells, int may_break) {
-    int w = (int)cells * x->cell;
+    int kern = TXT_KERNED(x->flags);
+    int w = kern ? txt_wk(RD_POOL + off, nb, x->cell, x->flags) : (int)cells * x->cell;
     if (!(w > LB.w && may_break && LB.w >= x->cell)) { lay_put_text(x, off, nb, cells, gap_cells, may_break); return; }
     u32 pos = off, rem_b = nb, rem_c = cells; int first = 1;
+    if (kern) {                                                 /* take letters until the line is full (at least one) */
+        int sp = txt_space(x->cell), bold = (x->flags & TF_BOLD) != 0;
+        while (rem_b > 0 && !L.full) {
+            int used = LB.nf > 0 ? LB.pen + (first ? gap_cells * sp : 0) : (LB.first_line ? LB.indent : 0);
+            int avail = LB.w - used;
+            if (avail <= 0 && LB.nf > 0) { lb_flush(); continue; }
+            u32 tb = 0, tc = 0; int acc = 0, f1 = 1;
+            while (tb < rem_b) {
+                u8 bt = RD_POOL[pos + tb];
+                int a = bt >= 0xE0 ? x->cell : (bt == 0x01 ? x->cell : txt_adv(txt_xf(bt, x->flags, f1), (tb + 1 < rem_b && RD_POOL[pos + tb + 1] < 0x80) ? txt_xf(RD_POOL[pos + tb + 1], x->flags, 0) : 0, x->cell, bold));
+                if (tc > 0 && acc + a > avail) break;
+                acc += a; tb += bt >= 0xE0 ? 3 : 1; tc++; f1 = 0;
+            }
+            lay_put_text(x, pos, tb, tc, first ? gap_cells : 0, first ? may_break : 0);
+            pos += tb; rem_b -= tb; first = 0;
+            if (rem_b > 0) lb_flush();
+        }
+        return;
+    }
     while (rem_c > 0 && !L.full) {
         int used = LB.nf > 0 ? LB.pen + (first ? gap_cells * x->cell : 0) : (LB.first_line ? LB.indent : 0);
         int avail = (LB.w - used) / x->cell;
@@ -633,6 +791,237 @@ static inline void lay_list_marker(u32 node, const css_style_t *st, int cx) {
 }
 
 /* ============================================================
+ * generated content: ::before / ::after, `content`, counters, quotes
+ *
+ * Before each layout (if any rule asked for it) one walk over the document in tree order does the part that needs document
+ * order: counter-reset / counter-increment, and turning every `content` value into the final bytes (attr(), counter(),
+ * quotes...). What it finds goes into a small table keyed by the owning element. During layout lay_children() looks the
+ * owner up and lays the generated boxes out as if they were its first and last child.
+ *
+ * The boxes are made-up element nodes allocated past the end of the real DOM and given back when the layout is done (see
+ * rd_layout); they are not linked into the owner's child chain, so nothing else ever sees them.
+ * ============================================================ */
+#define PE_MAX 400
+typedef struct { u32 owner; u32 node[2]; u8 has[2], pad[2]; } rd_pe_t;      /* [0] = ::before, [1] = ::after */
+static rd_pe_t PE_TAB[PE_MAX];
+static u32 pe_n;
+static u16 pe_idx[1024];                                                      /* open-addressed hash: owner -> PE_TAB index + 1 */
+
+static inline u32 pe_hash(u32 owner) { return (owner * 2654435761u) >> 22; }
+static inline rd_pe_t *pe_find(u32 owner) {
+    if (!pe_n) return 0;
+    for (u32 k = 0, h = pe_hash(owner); k < 1024; k++) {
+        u16 e = pe_idx[(h + k) & 1023];
+        if (!e) return 0;
+        if (PE_TAB[e - 1].owner == owner) return &PE_TAB[e - 1];
+    }
+    return 0;
+}
+static inline rd_pe_t *pe_add(u32 owner) {
+    rd_pe_t *old = pe_find(owner);
+    if (old) return old;
+    if (pe_n >= PE_MAX) return 0;
+    rd_pe_t *e = &PE_TAB[pe_n++];
+    e->owner = owner; e->node[0] = e->node[1] = 0; e->has[0] = e->has[1] = 0;
+    for (u32 k = 0, h = pe_hash(owner); k < 1024; k++) if (!pe_idx[(h + k) & 1023]) { pe_idx[(h + k) & 1023] = (u16)pe_n; break; }
+    return e;
+}
+
+/* ---- counters ---- */
+#define CN_MAX 128
+static u32 cn_name[CN_MAX]; static int cn_val[CN_MAX]; static u16 cn_lvl[CN_MAX]; static u32 cn_n;
+static int cn_quotes;                                                         /* open-quote nesting depth */
+static u32 cn_h_list_item;
+
+static inline void cn_instantiate(u32 h, int val, int lvl) {
+    for (u32 i = 0; i < cn_n; i++) if (cn_name[i] == h && cn_lvl[i] == lvl) { cn_val[i] = val; return; }   /* a sibling's counter of that name is replaced */
+    if (cn_n < CN_MAX) { cn_name[cn_n] = h; cn_val[cn_n] = val; cn_lvl[cn_n] = (u16)lvl; cn_n++; }
+}
+static inline void cn_increment(u32 h, int by, int lvl) {
+    for (int i = (int)cn_n - 1; i >= 0; i--) if (cn_name[i] == h) { cn_val[i] += by; return; }
+    cn_instantiate(h, by, lvl);                                               /* no such counter in scope: counter-increment makes one, starting at 0 */
+}
+static inline void cn_leave(int depth) { while (cn_n && cn_lvl[cn_n - 1] > depth) cn_n--; }
+
+/* "name 2 other -1 third": counter-reset / counter-increment values */
+static inline void cn_list(u32 off, u32 len, int is_reset, int lvl) {
+    const u8 *p = RD_POOL + off, *e = p + len, *ts; u32 tn;
+    while (css_tok(&p, e, &ts, &tn)) {
+        int x;
+        if (ts[0] == ',' || ts[0] == '/' || css_num(ts, tn, &x) == tn || css_kw(ts, tn, "none")) continue;
+        u32 h = css_hash(ts, tn);
+        int val = is_reset ? 0 : 1;
+        const u8 *q = p; const u8 *t2; u32 n2;
+        if (css_tok(&q, e, &t2, &n2) && css_num(t2, n2, &x) == n2) { val = x / 100; p = q; }
+        if (is_reset) cn_instantiate(h, val, lvl); else cn_increment(h, val, lvl);
+    }
+}
+
+static inline int cn_get(u32 h) {
+    for (int i = (int)cn_n - 1; i >= 0; i--) if (cn_name[i] == h) return cn_val[i];
+    return 0;
+}
+
+/* appends one counter value, formatted as `ls` (an LS_* style, or -1 for decimal-leading-zero), to the pool */
+static inline void cn_put(int v, int ls) {
+    char buf[16]; u32 bl = 0;
+    if (ls == LS_NONE) return;
+    if (ls == LS_DISC) { dom_pool_putc('*'); return; }
+    if (ls == LS_CIRCLE) { dom_pool_putc('o'); return; }
+    if (ls == LS_SQUARE) { dom_pool_putc('#'); return; }
+    if (v < 0 && (ls == LS_LOWER_ALPHA || ls == LS_UPPER_ALPHA || ls == LS_LOWER_ROMAN || ls == LS_UPPER_ROMAN)) ls = LS_DECIMAL;
+    if (ls == LS_LOWER_ALPHA || ls == LS_UPPER_ALPHA) {
+        if (v < 1) ls = LS_DECIMAL;
+        else { char t[8]; int nt = 0; u32 x = (u32)v; while (x && nt < 7) { x--; t[nt++] = (char)((ls == LS_UPPER_ALPHA ? 'A' : 'a') + (int)(x % 26)); x /= 26; } while (nt) dom_pool_putc((u8)t[--nt]); return; }
+    }
+    if (ls == LS_LOWER_ROMAN || ls == LS_UPPER_ROMAN) { lay_roman((u32)v, ls == LS_UPPER_ROMAN, buf, &bl); for (u32 k = 0; k < bl; k++) dom_pool_putc((u8)buf[k]); return; }
+    { char d[12]; int nd = 0; u32 x = v < 0 ? (u32)(-v) : (u32)v; do { d[nd++] = (char)('0' + x % 10); x /= 10; } while (x && nd < 10);
+      if (v < 0) dom_pool_putc('-');
+      if (ls == -1 && nd < 2 && v >= 0) dom_pool_putc('0');
+      while (nd) dom_pool_putc((u8)d[--nd]); }
+}
+static inline int cn_style_kw(const u8 *s, u32 n) {
+    if (css_kw(s, n, "decimal-leading-zero")) return -1;
+    int x = css_list_style_kw(s, n);
+    return x < 0 ? LS_DECIMAL : x;
+}
+
+/* Evaluates a `content` value for `owner` and appends the result to the pool; returns how many bytes it appended. */
+static u32 pe_eval(u32 owner, const u8 *v, u32 n) {
+    u32 start = dom_pool_len, i = 0;
+    while (i < n && !dom_truncated) {
+        u8 c = v[i];
+        if (css_is_ws(c)) { i++; continue; }
+        if (c == '"' || c == '\'') {
+            u8 q = c; i++;
+            while (i < n && v[i] != q) {
+                if (v[i] == '\\' && i + 1 < n) {
+                    i++;
+                    if (css_hexv(v[i]) >= 0) {
+                        u32 cp = 0; int k = 0;
+                        while (i < n && k < 6 && css_hexv(v[i]) >= 0) { cp = cp * 16 + (u32)css_hexv(v[i]); i++; k++; }
+                        if (i < n && css_is_ws(v[i])) i++;
+                        if (cp == 0xA) dom_pool_putc('\n');
+                        else if (cp >= 0x20 && cp < 0x7F) dom_pool_putc((u8)cp);
+                        else if (cp >= 0x80) { u8 o[4]; u32 m = dom_map_cp(cp, o); for (u32 j = 0; j < m; j++) dom_pool_putc(o[j]); }
+                        continue;
+                    }
+                    if (v[i] == '\n') { i++; continue; }
+                }
+                dom_pool_putc(v[i++]);
+            }
+            if (i < n) i++;
+            continue;
+        }
+        if (css_is_ident(c)) {
+            u32 e = css_ident_end(v, i, n);
+            if (e < n && v[e] == '(') {
+                u32 close = e + 1; int d = 1; u8 qq = 0;
+                while (close < n && d) { u8 ch = v[close]; if (qq) { if (ch == qq) qq = 0; } else if (ch == '"' || ch == '\'') qq = ch; else if (ch == '(') d++; else if (ch == ')') d--; close++; }
+                const u8 *a = v + e + 1; u32 al = (close > e + 1 ? close - 1 : close) - (e + 1);
+                if (css_kw(v + i, e - i, "attr")) {
+                    u32 k = 0; while (k < al && css_is_ws(a[k])) k++;
+                    u32 ke = k; while (ke < al && css_is_ident(a[ke])) ke++;
+                    u8 nm[16]; u32 ln = ke - k > 15 ? 15 : ke - k;
+                    for (u32 j = 0; j < ln; j++) nm[j] = css_lc(a[k + j]);
+                    u32 aid = dom_attr_id(nm, ln);
+                    if (aid != AT_NONE) { u32 vl; const u8 *vv = dom_attr(owner, aid, &vl); if (vv) for (u32 j = 0; j < vl; j++) dom_pool_putc(vv[j]); }
+                } else if (css_kw(v + i, e - i, "counter") || css_kw(v + i, e - i, "counters")) {
+                    int many = css_kw(v + i, e - i, "counters");
+                    const u8 *p = a, *ae = a + al, *t1; u32 n1;
+                    if (css_tok(&p, ae, &t1, &n1)) {
+                        u32 h = css_hash(t1, n1);
+                        const u8 *sep = 0; u32 sepn = 0; int ls = LS_DECIMAL; const u8 *t2; u32 n2;
+                        if (css_tok(&p, ae, &t2, &n2) && t2[0] == ',') {
+                            if (css_tok(&p, ae, &t2, &n2)) {
+                                if (many && (t2[0] == '"' || t2[0] == '\'') && n2 >= 2) { sep = t2 + 1; sepn = n2 - 2; if (css_tok(&p, ae, &t2, &n2) && t2[0] == ',' && css_tok(&p, ae, &t2, &n2)) ls = cn_style_kw(t2, n2); }
+                                else ls = cn_style_kw(t2, n2);
+                            }
+                        }
+                        if (!many) cn_put(cn_get(h), ls);
+                        else {
+                            int first = 1;
+                            for (u32 k2 = 0; k2 < cn_n; k2++) if (cn_name[k2] == h) { if (!first) for (u32 j = 0; j < sepn; j++) dom_pool_putc(sep[j]); cn_put(cn_val[k2], ls); first = 0; }
+                            if (first) cn_put(0, ls);
+                        }
+                    }
+                }                                                    /* url(), image-set(), ... : no pictures here */
+                i = close; continue;
+            }
+            if (css_kw(v + i, e - i, "open-quote")) { dom_pool_putc((cn_quotes & 1) ? '\'' : '"'); cn_quotes++; }
+            else if (css_kw(v + i, e - i, "close-quote")) { if (cn_quotes > 0) cn_quotes--; dom_pool_putc((cn_quotes & 1) ? '\'' : '"'); }
+            else if (css_kw(v + i, e - i, "no-open-quote")) cn_quotes++;
+            else if (css_kw(v + i, e - i, "no-close-quote")) { if (cn_quotes > 0) cn_quotes--; }
+            i = e; continue;
+        }
+        i++;
+    }
+    return dom_pool_len - start;
+}
+
+/* makes (once) the node pair for ::before / ::after of `owner`; returns the element node or 0 */
+static inline u32 pe_make_node(u32 owner, int which, u32 text_off, u32 text_len) {
+    if (dom_node_count + 2 > RD_NODE_MAX) return 0;
+    u32 el = dom_node_count++;
+    rd_node_t *n = &RD_NODES[el];
+    n->parent = owner; n->first = n->last = n->next = 0; n->a = n->b = 0;
+    n->kind = RDK_ELEM; n->tag = TG_SPAN; n->flags = (u16)(which == 0 ? DOMF_PE_BEFORE : DOMF_PE_AFTER); n->aux = 0;
+    if (text_len) {
+        u32 tx = dom_node_count++;
+        rd_node_t *t = &RD_NODES[tx];
+        t->parent = el; t->first = t->last = t->next = 0; t->a = text_off; t->b = text_len;
+        t->kind = RDK_TEXT; t->tag = 0; t->flags = 0; t->aux = 0;
+        n->first = n->last = tx;
+    }
+    return el;
+}
+
+/* one ::before or ::after of `owner` (whose computed style is `ost`) */
+static void pe_gen(u32 owner, const css_style_t *ost, int which, int lvl, rd_pe_t **slot) {
+    /* a throwaway element node is needed to ask css_compute for the pseudo-element's style; it becomes the real one if a box results */
+    if (dom_node_count + 2 > RD_NODE_MAX) return;
+    u32 mark = dom_node_count, pool_mark = dom_pool_len;
+    u32 el = pe_make_node(owner, which, 0, 0);
+    if (!el) return;
+    css_style_t ps; css_compute(el, ost, &ps);
+    if (!ps.has_content || ps.display == DISP_NONE) { dom_node_count = mark; return; }
+    if (ps.reset_len) cn_list(ps.reset_off, ps.reset_len, 1, lvl);
+    if (ps.incr_len) cn_list(ps.incr_off, ps.incr_len, 0, lvl);
+    u8 tmp[1];(void)tmp;
+    u32 off = dom_pool_len;
+    u32 n = pe_eval(owner, RD_POOL + ps.content_off, ps.content_len);
+    rd_pe_t *e = *slot ? *slot : (*slot = pe_add(owner));
+    if (!e) { dom_node_count = mark; dom_pool_len = pool_mark; return; }
+    dom_node_count = mark;                                                    /* now allocate the pair for real, text included */
+    u32 real = pe_make_node(owner, which, off, n);
+    if (!real) { dom_pool_len = pool_mark; return; }
+    e->node[which] = real; e->has[which] = 1;
+}
+
+static void pe_walk(u32 node, const css_style_t *pst, int depth) {
+    if (depth > 60 || dom_truncated) return;
+    css_style_t st; css_compute(node, pst, &st);
+    if (st.display == DISP_NONE) return;
+    if (st.reset_len) cn_list(st.reset_off, st.reset_len, 1, depth);
+    else if (RD_NODES[node].tag == TG_OL || RD_NODES[node].tag == TG_UL || RD_NODES[node].tag == TG_MENU || RD_NODES[node].tag == TG_DIR) cn_instantiate(cn_h_list_item, 0, depth);
+    if (st.incr_len) cn_list(st.incr_off, st.incr_len, 0, depth);
+    if (st.display == DISP_LIST_ITEM) cn_increment(cn_h_list_item, 1, depth);
+    rd_pe_t *slot = 0;
+    if (css_has_pe) pe_gen(node, &st, 0, depth + 1, &slot);
+    for (u32 c = RD_NODES[node].first; c; c = RD_NODES[c].next) if (RD_NODES[c].kind == RDK_ELEM) pe_walk(c, &st, depth + 1);
+    if (css_has_pe) pe_gen(node, &st, 1, depth + 1, &slot);
+    cn_leave(depth);
+}
+
+static void pe_build(void) {
+    pe_n = 0; cn_n = 0; cn_quotes = 0;
+    for (u32 i = 0; i < 1024; i++) pe_idx[i] = 0;
+    cn_h_list_item = css_hash((const u8 *)"list-item", 9);
+    if (!css_has_pe && !css_has_counters) return;
+    pe_walk(dom_html, 0, 0);
+}
+
+/* ============================================================
  * intrinsic (min-content / max-content) widths
  * ============================================================ */
 typedef struct { int mn, mx, line, run; } intr_t;
@@ -656,15 +1045,16 @@ static inline void intr_text(u32 node, const css_style_t *pst, intr_t *a) {
         return;
     }
     int sp = 0;
+    int kern = rd_kern; u8 tf = st_tflags(pst); int spw = kern ? txt_space(c) : c;     /* the same widths the line builder will use */
     while (i < len) {
         if (dom_is_ws(t[i])) { sp = 1; i++; continue; }
         u32 j = i, cells = 0; while (j < len && !dom_is_ws(t[j])) { j += t[j] >= 0xE0 ? 3 : 1; cells++; }
-        int w = (int)cells * c;
-        if (sp && a->line > 0) { a->line += c; if (ws != WS_NOWRAP) { if (a->run > a->mn) a->mn = a->run; a->run = 0; } else a->run += c; }
+        int w = kern ? txt_wk(t + i, j - i, c, tf) : (int)cells * c;
+        if (sp && a->line > 0) { a->line += spw; if (ws != WS_NOWRAP) { if (a->run > a->mn) a->mn = a->run; a->run = 0; } else a->run += spw; }
         a->line += w; a->run += w;
         sp = 0; i = j;
     }
-    if (sp && a->line > 0) { a->line += c; if (ws != WS_NOWRAP) { if (a->run > a->mn) a->mn = a->run; a->run = 0; } }
+    if (sp && a->line > 0) { a->line += spw; if (ws != WS_NOWRAP) { if (a->run > a->mn) a->mn = a->run; a->run = 0; } }
 }
 
 static inline void lay_box_extras(const css_style_t *st, int base, int *left, int *right) {
@@ -866,6 +1256,13 @@ static void lay_atomic(u32 node, const css_style_t *st, const css_style_t *pst) 
     lb_add(i0, ml + cw + hor + mr, mt + hbb + mb, mt + hbb - extra, va, LB.space ? pst->cell : 0, 1, 1);
 }
 
+static inline void lay_inline_child(u32 c, const css_style_t *st) {         /* one element child of an inline element */
+    css_style_t cs; css_compute(c, st, &cs);
+    if (cs.display == DISP_NONE) return;
+    if (lay_is_block_display(cs.display)) { lb_flush(); lay_block(c, &cs, LB.cur); }
+    else lay_inline_elem(c, &cs, st);
+}
+
 static void lay_inline_elem(u32 node, const css_style_t *st, const css_style_t *pst) {
     int tag = RD_NODES[node].tag;
     if (tag == TG_BR) { lb_br(); return; }
@@ -879,16 +1276,16 @@ static void lay_inline_elem(u32 node, const css_style_t *st, const css_style_t *
     int ml = rs(st->margin[3], LB.w), pl = rs(st->padding[3], LB.w), mr = rs(st->margin[1], LB.w), pr = rs(st->padding[1], LB.w);
     lay_spacer(st, ml + pl + st->bw[3], LB.space, 1);
     int only_summary = (tag == TG_DETAILS && !rd_node_open(node));
+    rd_pe_t *pe = pe_n ? pe_find(node) : 0;
+    if (pe && pe->has[0]) lay_inline_child(pe->node[0], st);
     for (u32 c = RD_NODES[node].first; c && !L.full; c = RD_NODES[c].next) {
         if (only_summary && RD_NODES[c].tag != TG_SUMMARY) continue;
         rd_node_t *cn = &RD_NODES[c];
         if (cn->kind == RDK_TEXT) { lay_text(c, st); continue; }
         if (cn->kind != RDK_ELEM) continue;
-        css_style_t cs; css_compute(c, st, &cs);
-        if (cs.display == DISP_NONE) continue;
-        if (lay_is_block_display(cs.display)) { lb_flush(); lay_block(c, &cs, LB.cur); }
-        else lay_inline_elem(c, &cs, st);
+        lay_inline_child(c, st);
     }
+    if (pe && pe->has[1]) lay_inline_child(pe->node[1], st);
     lay_spacer(st, mr + pr + st->bw[1], 0, 0);
     L.link = saved_link;
     L.depth--;
@@ -897,6 +1294,87 @@ static void lay_inline_elem(u32 node, const css_style_t *st, const css_style_t *
 /* ============================================================
  * block containers
  * ============================================================ */
+/* ---------- position: absolute / fixed ----------
+ * An out-of-flow box is not laid out where it sits in the markup: it is queued, and laid out when its containing block
+ * (the nearest positioned ancestor, or the page for `fixed` and for no such ancestor) is finished, so that `bottom` and
+ * `right` know the block's size and the box is painted on top of the in-flow content. */
+static int lay_forced(u32 node, const css_style_t *st, int x, int y, int content_w, int force_h, int ref_w);
+typedef struct { u32 node; int sx, sy; u8 fixed, done; } rd_abs_t;
+#define RD_ABS_MAX 24
+static rd_abs_t ABSQ[RD_ABS_MAX];
+static int abs_n;
+
+static void lay_style_of(u32 node, css_style_t *out) {          /* a node's computed style, by walking its real ancestor chain */
+    u32 chain[48]; int d = 0;
+    for (u32 p = node; p && d < 48; p = RD_NODES[p].parent) if (RD_NODES[p].kind == RDK_ELEM) chain[d++] = p;
+    css_style_t a, b; const css_style_t *pp = 0;
+    css_style_init(&a);
+    for (int i = d - 1; i >= 0; i--) { css_compute(chain[i], pp, &a); b = a; pp = &b; }
+    *out = a;
+}
+static void lay_abs_push(u32 node, const css_style_t *cs, int sx, int sy) {
+    for (int i = 0; i < abs_n; i++) if (ABSQ[i].node == node && !ABSQ[i].done) { ABSQ[i].sx = sx; ABSQ[i].sy = sy; return; }   /* re-laid by a flex/grid second pass */
+    if (abs_n >= RD_ABS_MAX) return;
+    ABSQ[abs_n].node = node; ABSQ[abs_n].sx = sx; ABSQ[abs_n].sy = sy; ABSQ[abs_n].fixed = (u8)(cs->position == POS_FIXED); ABSQ[abs_n].done = 0;
+    abs_n++;
+}
+static void lay_abs_one(const rd_abs_t *q, int cbx, int cby, int cbw, int cbh) {
+    css_style_t cs; lay_style_of(q->node, &cs);
+    if (cs.display == DISP_NONE) return;
+    int ml = rs(cs.margin[3], cbw), mr = rs(cs.margin[1], cbw);
+    int hor = rs(cs.padding[3], cbw) + rs(cs.padding[1], cbw) + cs.bw[3] + cs.bw[1];
+    int has_l = !css_len_is_auto(cs.off[3]), has_r = !css_len_is_auto(cs.off[1]);
+    int has_t = !css_len_is_auto(cs.off[0]), has_b = !css_len_is_auto(cs.off[2]);
+    int l = has_l ? css_len_resolve(cs.off[3], cbw) : 0, r = has_r ? css_len_resolve(cs.off[1], cbw) : 0;
+    int t = has_t ? css_len_resolve(cs.off[0], cbh) : 0, bt = has_b ? css_len_resolve(cs.off[2], cbh) : 0;
+    int cw;
+    if (!css_len_is_auto(cs.width)) { cw = css_len_resolve(cs.width, cbw); if (cs.box_sizing_border) cw -= hor; }
+    else if (has_l && has_r) cw = cbw - l - r - ml - mr - hor;
+    else {
+        int mn, mx; lay_intrinsic(q->node, &cs, &mn, &mx);
+        int room = cbw - ml - mr - hor - (has_l ? l : 0) - (has_r ? r : 0);
+        cw = imin(mx, imax(mn, room));
+    }
+    cw = lay_clamp_w(&cs, cw, cbw, hor);
+    if (cw < 0) cw = 0;
+    int total_w = cw + hor + ml + mr;
+    int x = has_l ? cbx + l : has_r ? cbx + cbw - r - total_w : q->sx;
+    int n0 = (int)L.n, h = lay_forced(q->node, &cs, x, 0, cw, -1, cbw);
+    int y = has_t ? cby + t : has_b ? cby + cbh - bt - h : q->sy;
+    if (y) dl_translate(n0, (int)L.n, 0, y);
+}
+/* lays out the queued boxes that belong to the containing block (cbx,cby,cbw,cbh); `root` = the page itself: takes everything left */
+static void lay_abs_flush(int q0, int cbx, int cby, int cbw, int cbh, int root) {
+    int n = abs_n;
+    /* paint order: ascending z-index, source order among equals (a stable pick-the-smallest-next walk; the queue is tiny) */
+    int zs[RD_ABS_MAX];
+    for (int i = q0; i < n; i++) { css_style_t cs; lay_style_of(ABSQ[i].node, &cs); zs[i] = cs.has_z ? cs.zindex : 0; }
+    for (;;) {
+        int best = -1;
+        for (int i = q0; i < n; i++) {
+            if (ABSQ[i].done || (ABSQ[i].fixed && !root)) continue;
+            if (best < 0 || zs[i] < zs[best]) best = i;
+        }
+        if (best < 0 || L.full) break;
+        rd_abs_t q = ABSQ[best]; ABSQ[best].done = 1;
+        lay_abs_one(&q, cbx, cby, cbw, cbh);
+    }
+    int k = q0;                                                  /* drop what was laid out, keep what belongs further up */
+    for (int i = q0; i < abs_n; i++) if (!ABSQ[i].done) ABSQ[k++] = ABSQ[i];
+    abs_n = k;
+}
+
+/* one element child (a real one, or a made-up ::before / ::after box) of a block container */
+static void lay_child_elem(u32 c, const css_style_t *pst, lbox_t *cur) {
+    css_style_t cs; css_compute(c, pst, &cs);
+    if (cs.display == DISP_NONE) return;
+    if ((cs.position == POS_ABSOLUTE || cs.position == POS_FIXED) && abs_n < RD_ABS_MAX && pst->display != DISP_FLEX && pst->display != DISP_INLINE_FLEX && pst->display != DISP_GRID) {
+        lay_abs_push(c, &cs, cur->x, cur->y); return;
+    }
+    if (lay_is_block_display(cs.display)) { lb_flush(); lay_block(c, &cs, cur); }
+    else lay_inline_elem(c, &cs, pst);
+}
+
 static void lay_children(u32 parent, const css_style_t *pst, lbox_t *cur) {
     if (L.full || L.depth > RD_MAX_DEPTH) return;
     L.depth++;
@@ -907,16 +1385,16 @@ static void lay_children(u32 parent, const css_style_t *pst, lbox_t *cur) {
     int lh = st_line_height(pst);
     LB.strut_h = lh; LB.strut_asc = st_asc(pst, lh);
     int only_summary = (RD_NODES[parent].tag == TG_DETAILS && !rd_node_open(parent));
+    rd_pe_t *pe = pe_n ? pe_find(parent) : 0;
+    if (pe && pe->has[0]) lay_child_elem(pe->node[0], pst, cur);
     for (u32 c = RD_NODES[parent].first; c && !L.full; c = RD_NODES[c].next) {
         rd_node_t *cn = &RD_NODES[c];
         if (only_summary && cn->tag != TG_SUMMARY) continue;
         if (cn->kind == RDK_TEXT) { lay_text(c, pst); continue; }
         if (cn->kind != RDK_ELEM) continue;
-        css_style_t cs; css_compute(c, pst, &cs);
-        if (cs.display == DISP_NONE) continue;
-        if (lay_is_block_display(cs.display)) { lb_flush(); lay_block(c, &cs, cur); }
-        else lay_inline_elem(c, &cs, pst);
+        lay_child_elem(c, pst, cur);
     }
+    if (pe && pe->has[1] && !L.full) lay_child_elem(pe->node[1], pst, cur);
     lb_flush();
     LB = saved;
     L.depth--;
@@ -954,6 +1432,7 @@ static void lay_block(u32 node, const css_style_t *st, lbox_t *pc) {
     int hd = st_height_decl(st);
     if (hd >= 0 && st->box_sizing_border) hd = imax(0, hd - ver);
     int minh = (!css_len_is_auto(st->minh) && st->minh.pct == 0) ? st->minh.px : 0;
+    if (st->aspect && hd < 0 && !rk) { int ah = (int)((long)w * 256 / st->aspect); if (ah > minh) minh = ah; }   /* aspect-ratio: width known, height auto */
     int visible = st->bg != CSS_NOCOLOR || st_has_border(st);
     int has_h = hd >= 0 || minh > 0;
     int flush_top = visible || pt > 0 || bt > 0 || has_h || rk;
@@ -962,6 +1441,7 @@ static void lay_block(u32 node, const css_style_t *st, lbox_t *pc) {
     else { in.pend = mcombine(pc->pend, mt); pc->pend = 0; }
     int top_y = pc->y;
     int bx_x = pc->x + ml;
+    int item0 = (int)L.n, abs_q0 = abs_n;
     dl_box_t bx = dl_box_reserve(st);
     int cx = bx_x + bl + pl, content_top = top_y + bt + pt;
     in.x = cx; in.w = w; in.y = content_top;
@@ -976,6 +1456,8 @@ static void lay_block(u32 node, const css_style_t *st, lbox_t *pc) {
         m->x = (short)(cx - st->cell - 3); m->cell = st->cell; m->color = st->color; m->ref = node;
         L.mark_item = (int)L.n - 1; L.mark_cell = st->cell; marker_idx = L.mark_item;
     }
+    int clip_idx = -1;
+    if (st->overflow_hidden && !rk && hd != 0) { rd_item_t *ci = dl_new(); ci->kind = DL_CLIP; clip_idx = (int)L.n - 1; }
     if (rk) {
         lay_emit_replaced(node, st, rk, ctl, cx, content_top, w, ch);
         in.y = content_top + ch;
@@ -998,7 +1480,25 @@ static void lay_block(u32 node, const css_style_t *st, lbox_t *pc) {
         if (!css_len_is_auto(st->maxh) && st->maxh.pct == 0 && st->overflow_hidden) { int m = st->maxh.px; if (st->box_sizing_border) m -= ver; if (chh > m) chh = imax(0, m); }
     } else chh = ch;
     int end_y = content_top + chh + pb + bb;
+    if (clip_idx >= 0) {                                         /* overflow: hidden -- everything laid out since the DL_CLIP is cut at the padding box */
+        rd_item_t *ci = &RD_ITEMS[clip_idx];
+        ci->x = (short)(bx_x + bl); ci->y = top_y + bt; ci->w = (short)(w + pl + pr); ci->h = (short)(end_y - top_y - bt - bb);
+        rd_item_t *ce = dl_new(); ce->kind = DL_CLIP_END;
+    }
     dl_box_fill(bx, bx_x, top_y, w + hor, end_y - top_y, st, 0);
+    if (st->position != POS_STATIC) {
+        lay_abs_flush(abs_q0, bx_x + bl, top_y + bt, w + pl + pr, end_y - top_y - bt - bb, 0);
+        if (st->position == POS_RELATIVE) {                      /* shifted when painted; the space it takes in the flow stays put */
+            int dx = !css_len_is_auto(st->off[3]) ? css_len_resolve(st->off[3], avail) : !css_len_is_auto(st->off[1]) ? -css_len_resolve(st->off[1], avail) : 0;
+            int dy = !css_len_is_auto(st->off[0]) ? css_len_resolve(st->off[0], 0) : !css_len_is_auto(st->off[2]) ? -css_len_resolve(st->off[2], 0) : 0;
+            if (dx || dy) dl_translate(item0, (int)L.n, dx, dy);
+        }
+    }
+    if (st->has_tr) {                                            /* transform: translate() -- percentages are of the box itself */
+        int bw_ = w + hor, bh_ = end_y - top_y;
+        int dx = st->tx.px + st->tx.pct * bw_ / 1000, dy = st->ty.px + st->ty.pct * bh_ / 1000;
+        if (dx || dy) dl_translate(item0, (int)L.n, dx, dy);
+    }
     pc->y = end_y;
     pc->pend = flush_bot ? mb : mcombine(carry, mb);
 }
@@ -1546,11 +2046,15 @@ static void lay_table(u32 node, const css_style_t *st, lbox_t *pc) {
 /* Lays out the parsed document for a viewport `vw` pixels wide. Returns the document height. */
 static int rd_layout(int vw, int vh) {
     css_viewport_w = vw; css_viewport_h = vh;
+    rd_kern = (u8)(font_kerning != 0);                     /* page text follows the Kerning setting as it is now; the renderer reads this snapshot */
     L.n = 0; L.full = 0; L.link = 0; L.mark_item = -1; L.depth = 0; L.scratch_top = 0; L.last_w = 0;
     dom_pool_len = L.pool_mark;
     for (u32 i = 0; i < dom_node_count; i++) RD_NODES[i].flags &= (u16)~1u;
     css_load_document();
+    u32 nodes_mark = dom_node_count;                        /* ::before / ::after boxes are made up past the real nodes and handed back below */
+    pe_build();
     css_zero(&LB, sizeof(LB));
+    abs_n = 0;
     css_style_t root, body;
     css_compute(dom_html, 0, &root);
     css_compute(dom_body, &root, &body);
@@ -1559,6 +2063,8 @@ static int rd_layout(int vw, int vh) {
     lbox_t top; top.x = 0; top.w = vw; top.y = 0; top.pend = 0;
     lay_block(dom_html, &root, &top);
     L.doc_h = top.y + top.pend;
+    lay_abs_flush(0, 0, 0, vw, vh > L.doc_h ? vh : L.doc_h, 1);   /* what no positioned ancestor claimed belongs to the page */
+    dom_node_count = nodes_mark; pe_n = 0;
     return L.doc_h;
 }
 

@@ -28,6 +28,7 @@ static void mw_autotest_step(void) {
         kstrcpy(web_urlbar_buf, MW_AUTOTEST_URL, sizeof(web_urlbar_buf));
         web_urlbar_len = 0;
         while (web_urlbar_buf[web_urlbar_len]) web_urlbar_len++;
+        tf_to_end(&web_urlbar_tf, web_urlbar_buf);
 #ifdef MW_AUTOTEST_DNS_OVERRIDE
         net_cfg.dns_ip = MW_AUTOTEST_DNS_OVERRIDE;   /* pretend DHCP handed out THIS DNS server (e.g. a dead one) */
 #endif

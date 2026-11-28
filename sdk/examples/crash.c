@@ -26,7 +26,7 @@ void mwp_entry(void) {
         mw_text(8, 122, "ESC quits", mw_ui_color(MW_TH_SHADOW));
         sys.present();
         int k = sys.key_poll();
-        volatile unsigned zero = 0, ktext = 0x10000;
+        volatile unsigned zero = 0, ktext = 0x900000;     /* MW_KERNEL_BASE: the kernel's first byte (read-only) */
         if (k == MW_KEY_ESC) return;
         if (k == '1') *(volatile int *)zero = 1;
         if (k == '2') { volatile int v = *(volatile int *)zero; (void)v; }

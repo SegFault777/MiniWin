@@ -29,7 +29,7 @@
 #define HR_BUF ((u8 *)MW_HTTP_BODY_ADDR)
 #define HR_BUF_SIZE MW_HTTP_BODY_SIZE
 #endif
-#define HR_LOCATION_MAX 400
+#define HR_LOCATION_MAX 1200            /* a redirect may point at a path of WEB_PATH_MAX (1024) plus scheme and host */
 #define HR_CTYPE_MAX 64
 
 typedef struct {
@@ -49,6 +49,7 @@ typedef struct {
     u32 body_len;         /* length of the decoded body, valid after hr_finish() */
     char location[HR_LOCATION_MAX];   /* Location: header, if any */
     char content_type[HR_CTYPE_MAX];  /* Content-Type: header value, if any */
+    u16 alt_h3_port;                  /* Alt-Svc: h3=":PORT" -- the server offers HTTP/3 on this UDP port (0 = no offer) */
 } hr_t;
 
 static hr_t hr;
@@ -57,7 +58,7 @@ static inline void hr_reset(void) {
     hr.len = 0; hr.truncated = 0; hr.too_big = 0; hr.hdr_done = 0; hr.body_start = 0; hr.status = 0;
     hr.chunked = 0; hr.have_clen = 0; hr.clen = 0; hr.encoded = 0; hr.complete = 0;
     hr.chunk_pos = 0; hr.finished = 0; hr.body_len = 0;
-    hr.location[0] = 0; hr.content_type[0] = 0;
+    hr.location[0] = 0; hr.content_type[0] = 0; hr.alt_h3_port = 0;
 }
 
 /* --- tiny string helpers (freestanding: no libc) --- */
@@ -152,6 +153,16 @@ static inline void hr_parse_headers(u32 header_end /* offset of the first byte A
             hr_copy_value(hr.location, sizeof(hr.location), v, line_end);
         } else if ((v = hr_header_value(p, line_end, "content-type"))) {
             hr_copy_value(hr.content_type, sizeof(hr.content_type), v, line_end);
+        } else if ((v = hr_header_value(p, line_end, "alt-svc"))) {
+            /* h3=":443"; ma=86400 -- an offer for the SAME host only (an explicit host before the colon is ignored). `clear` withdraws it. */
+            for (const u8 *q = v; q + 5 < line_end; q++) {
+                if (q[0] == 'h' && q[1] == '3' && q[2] == '=' && q[3] == '"' && q[4] == ':') {
+                    u32 port = 0; const u8 *d = q + 5;
+                    while (d < line_end && *d >= '0' && *d <= '9' && port < 65535) { port = port * 10 + (u32)(*d - '0'); d++; }
+                    if (d < line_end && *d == '"' && port > 0 && port < 65536) hr.alt_h3_port = (u16)port;
+                    break;
+                }
+            }
         }
         p = line_end < end ? line_end + 1 : end;
     }

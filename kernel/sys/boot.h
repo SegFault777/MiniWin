@@ -20,6 +20,10 @@ static void boot_heap_init(void) {
     notepads = (notepad_t *)kzalloc(sizeof(notepad_t) * NOTEPAD_MAX);
     files_rows = (fx_row_t *)kzalloc(sizeof(fx_row_t) * FX_ROWS_MAX);
     tls_conn_p = (tls_conn_t *)kzalloc(sizeof(tls_conn_t));
+    sm_ent   = (sm_ent_t (*)[SM_MAXE])kzalloc(sizeof(sm_ent_t) * SM_LEVELS * SM_MAXE);      /* the Programs flyouts (ui/startmenu.h) */
+    ins_rows = (ins_row_t *)kzalloc(sizeof(ins_row_t) * INS_MAX_ROWS);                        /* the INSTALL window (apps/installer.h) */
+    sma_prog = (sma_prog_t *)kzalloc(sizeof(sma_prog_t) * SMA_ROWS);                          /* the Add... wizard (apps/startmenu_add.h) */
+    sma_dir  = (sma_dir_t *)kzalloc(sizeof(sma_dir_t) * SMA_ROWS);
     if (!notepads || !files_rows || !tls_conn_p) {
         const char *const msg[] = { "MiniWin has stopped.", "", "ERROR MW-K02 NO_HEAP", "", "The kernel heap could not hold its start-up tables." };
         fatal_screen(msg, 5);
@@ -38,10 +42,7 @@ static void kernel_boot(void) {
     __asm__ volatile ("ud2");
 #endif
 
-    /* The Korean font ships compressed (font_ko_data.h) and has to be inflated before the first glyph is drawn. A
-     * failure here is a build bug, not a runtime condition: say so over serial and carry on (Hangul would be garbage,
-     * everything else works) rather than refuse to boot a machine whose only problem is a font. */
-    serial_puts(ko_font_init() ? "[BOOT] Korean font inflated and verified\n" : "[BOOT] WARNING: Korean font failed to inflate/verify\n");
+    /* (The Korean font is loaded from the font pack further down, once the disk and the heap are up: kernel/fontpack.h.) */
 
     /* The PCI bus has to be known before the disk is: the BIOS may have booted us from an AHCI SATA disk (or, later, a SCSI
      * controller), and those are PCI devices the storage layer finds through this list. (It also dumps every device over
@@ -82,9 +83,15 @@ static void kernel_boot(void) {
         fatal_screen(msg, 7);
     }
     mm_init_boot();
-    boot_heap_init();   /* the big tables that used to be static: Notepad windows, MiniFiles rows, the TLS connection (frees ~58 KB of .bss) */
+    boot_heap_init();
     if (!st_boot_found) live_try();   /* no disk on any bus carries our boot sector: are we a live disc? then run from a RAM copy of it (kernel/live.h) */
+    /* (This must come BEFORE the font pack is read: on a live disc the system area is only reachable through the RAM copy live_try() sets up --
+     * until alpha-14 the font was read first, from an ATA disk that is not there, and a live boot had no Hangul.) */
+    /* The Korean font: face 0 of the font pack (kernel/fontpack.h), into MW_KFONT_ADDR, before the first frame. A failure costs the
+     * Hangul glyphs only (blank): say so over serial and carry on rather than refuse to boot a machine whose only problem is a font. */
+    serial_puts(fontpack_boot() ? "[BOOT] Korean font loaded from the font pack and verified\n" : "[BOOT] WARNING: Korean font missing or damaged in the font pack\n");   /* the big tables that used to be static: Notepad windows, MiniFiles rows, the TLS connection (frees ~58 KB of .bss) */
     paging_init();      /* identity map with a null page, a read-only kernel image and guard pages; 0 = left off (the kernel runs as before) */     /* everything above the last fixed region (0x900000 up) becomes pages + a heap; a failure only means kmalloc() returns 0 */
+    serial_puts("[BOOT] video mode "); serial_put_dec((u32)VGA_WIDTH); serial_puts("x"); serial_put_dec((u32)VGA_HEIGHT); serial_puts(", "); serial_put_dec((u32)vga_bpp); serial_puts(" bits per pixel\n");
     if (!vga_color_layout_is_standard()) {
         /* Every real 32bpp direct-color VBE implementation this kernel
          * has ever encountered uses the same red=16/green=8/blue=0 bit
@@ -96,7 +103,7 @@ static void kernel_boot(void) {
         const char *const msg[] = { "MiniWin has stopped.", "", "ERROR MW-K02 VBE_PIXEL_FORMAT_UNSUPPORTED",
                                     "the video mode's colour channels are not in the",
                                     "standard red-green-blue order this kernel uses.",
-                                    "", "See docs/dev/BOOT-PROCESS.md." };
+                                    "", "See docs/en/dev/BOOT-PROCESS.md." };
         fatal_screen(msg, 7);
     }
 

@@ -7,7 +7,7 @@
  * program can be pasted into Notepad and the other way round. Text only; a copy that is longer than CLIP_MAX is refused, not cut
  * (a silently shortened paste is worse than none). */
 #define CLIP_MAX 4096u
-static char clip_buf[CLIP_MAX];
+#define clip_buf ((char *)MW_BSSX_CLIP)     /* lives in memmap.h's evicted-from-.bss block; kernel.c zeroes it at boot */
 static u32  clip_len = 0;
 
 static int clip_set(const void *data, u32 len) {

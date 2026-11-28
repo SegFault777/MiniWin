@@ -8,7 +8,7 @@
  * pointer, DMA buffer or device register changes -- but the pages are no longer all alike:
  *   - page 0 is NOT PRESENT: a null-pointer read or write (in the kernel or in a program) is a page fault, not a silent access to the
  *     BIOS data at 0;
- *   - the kernel's own code and constants (0x10000 up to `_ro_end`, kernel/link.ld) are READ-ONLY (CR0.WP makes ring 0 obey it too);
+ *   - the kernel's own code and constants (`_kernel_start` = MW_KERNEL_BASE up to `_ro_end`, kernel/link.ld) are READ-ONLY (CR0.WP makes ring 0 obey it too);
  *   - guard pages -- present in the address space but not mapped -- sit under the kernel stack and under the stack of every program that
  *     runs in a window, so a runaway recursion faults at the edge of the stack instead of eating whatever lies below it;
  *   - those faults are survivable: a program in a window that faults is stopped, its window closed, and the desktop carries on
@@ -19,10 +19,10 @@
  * to 4 GB -- RAM beyond 1 GB, the video frame buffer, device registers (PCI BARs) -- with 4 MB pages (PSE), present and writable, with
  * the cache attributes left to the MTRRs as before paging. The page directory and tables come from mm.h (about 128 KB for 128 MB of RAM).
  *
- * WHAT IT DOES NOT DO (yet), plainly: every page is still supervisor-only and every program still runs in ring 0, so a program can write
- * anywhere that is writable -- the kernel's data, other windows' memory, the page tables themselves. Isolation needs ring 3: user
- * segments and a TSS (this file already builds the GDT and a main TSS), user/supervisor bits on exactly the pages a program owns, and
- * `int 0x80` gates in front of the syscall table. That is the next step; nothing here has to be undone for it.
+ * WHAT IT DOES NOT DO, plainly: a program built the classic way still runs in ring 0, so it can write anywhere that is writable -- the
+ * kernel's data, other windows' memory, the page tables themselves. A program built with --ring3 (1.1-alpha-14, kernel/ring3.h) is the
+ * answer: every page here is supervisor-only (US = 0) EXCEPT the ones ring3.h hands to a program in ITS OWN directory (as_t below) -- its slot,
+ * stack and heap blocks -- and it asks the kernel for things through `int 0x80` (the GDT's user segments 0x2B/0x33 and the TSS's esp0, built below).
  *
  * Needs: mm.h (page allocation), fatal.h (the IDT: gate 8 is replaced by the task gate), memmap.h (the stack). */
 
@@ -32,9 +32,11 @@
 #define PG_PS  0x80u
 #define PG_4K_LIMIT 0x40000000u          /* RAM below 1 GB gets 4 KB pages */
 
+extern u8 _kernel_start[];                /* kernel/link.ld: where the kernel (unpacked by the boot loader) starts */
 extern u8 _ro_end[];                     /* kernel/link.ld: end of the kernel's code + constants, page aligned */
 
 static u32 *pg_dir = 0;
+static u32 *pg_cur_dir = 0;                /* the directory CR3 holds right now (the kernel's, or a ring-3 program's: see as_enter below) */
 static int  pg_enabled = 0;
 static u32  pg_tables = 0, pg_guards = 0, pg_ro_pages = 0, pg_ram_top = 0;
 
@@ -67,7 +69,9 @@ typedef struct {
     u16 trap, iomap;
 } __attribute__((packed)) pg_tss_t;
 static pg_tss_t pg_tss_main, pg_tss_df;
-static u32 pg_gdt5[5 * 2];                                         /* null, code, data (copied from stage 2), main TSS (0x18), double-fault TSS (0x20) */
+static u32 pg_gdt5[7 * 2];                                         /* null, code, data (copied from stage 2), main TSS (0x18), double-fault TSS (0x20), user code (0x2B), user data (0x33) */
+#define PG_SEL_UCODE 0x2Bu                                         /* ring 3 (RPL 3) flat code, 4 GB */
+#define PG_SEL_UDATA 0x33u                                         /* ring 3 flat data/stack */
 static u8  pg_df_stack[8192] __attribute__((aligned(16)));
 #define PG_SEL_TSS_MAIN 0x18u
 #define PG_SEL_TSS_DF   0x20u
@@ -106,6 +110,8 @@ static void pg_build_gdt(void) {
     pg_tss_df.cs = 0x08; pg_tss_df.ss = pg_tss_df.ds = pg_tss_df.es = pg_tss_df.fs = pg_tss_df.gs = 0x10;
     pg_tss_df.cr3 = (u32)(unsigned long)pg_dir; pg_tss_main.cr3 = (u32)(unsigned long)pg_dir; pg_tss_df.iomap = (u16)sizeof(pg_tss_t);
     pg_gdt_tss(3, &pg_tss_main); pg_gdt_tss(4, &pg_tss_df);
+    pg_gdt5[10] = 0x0000FFFFu; pg_gdt5[11] = 0x00CFFA00u;             /* 5: user code: base 0, limit 4 GB, present, DPL 3, execute/read, 32-bit */
+    pg_gdt5[12] = 0x0000FFFFu; pg_gdt5[13] = 0x00CFF200u;             /* 6: user data: the same, read/write */
     struct { u16 limit; u32 base; } __attribute__((packed)) d = { (u16)(sizeof pg_gdt5 - 1), (u32)(unsigned long)pg_gdt5 };
     __asm__ volatile ("lgdt %0" : : "m"(d));                         /* same flat code/data, two TSS descriptors more: no segment register needs reloading */
     __asm__ volatile ("ltr %%ax" : : "a"((u16)PG_SEL_TSS_MAIN));
@@ -138,13 +144,13 @@ static int paging_init(void) {
             u32 addr = (i * 1024u + j) * 4096u, fl = PG_P | PG_RW;
             if (addr == 0) { tabs[i][j] = 0; continue; }             /* the null page */
             if (addr == guard_stack) { tabs[i][j] = 0; pg_guards++; continue; }      /* under the kernel stack */
-            if (addr >= 0x10000u && addr < ro_end) { fl = PG_P; pg_ro_pages++; }      /* kernel code + constants: read-only */
+            if (addr >= (u32)(unsigned long)_kernel_start && addr < ro_end) { fl = PG_P; pg_ro_pages++; }      /* kernel code + constants: read-only */
             tabs[i][j] = addr | fl;
         }
-        dir[i] = (u32)(unsigned long)tabs[i] | PG_P | PG_RW;
+        dir[i] = (u32)(unsigned long)tabs[i] | PG_P | PG_RW | PG_US;      /* user/supervisor is decided per page: every PTE below has US = 0 unless ring3.h hands it to a program */
     }
     for (u32 i = chunks; i < 1024; i++) dir[i] = (i << 22) | PG_P | PG_RW | PG_PS;   /* the rest of the 4 GB: 4 MB pages */
-    pg_dir = dir; pg_tables = chunks;
+    pg_dir = dir; pg_cur_dir = dir; pg_tables = chunks;
     pg_build_gdt();
     __asm__ volatile (
         "movl %%cr4, %%eax\n orl $0x10, %%eax\n movl %%eax, %%cr4\n"           /* PSE */
@@ -152,6 +158,106 @@ static int paging_init(void) {
         "movl %%cr0, %%eax\n orl $0x80010000, %%eax\n movl %%eax, %%cr0\n"      /* PG | WP */
         "jmp 1f\n1:\n" : : "r"((u32)(unsigned long)dir) : "eax", "memory");
     pg_enabled = 1;
+    return 1;
+}
+
+
+/* ---------------------------------------------------------------- an address space per program (1.1-alpha-14) */
+/* Every ring-3 program gets a PAGE DIRECTORY of its own. It starts as a copy of the kernel's (pg_dir): the same identity map of the whole machine,
+ * every page supervisor-only, so the kernel runs unchanged under any of them. What makes a program's directory different is a handful of PRIVATE page
+ * tables (a copy of the shared table, taken the first time the program gets a page in that 4 MB region) in which the program's own pages are marked
+ * user -- and, for the loader's slot (0x8F0000 .. 0x900000, the address every .MWP is linked for), mapped to pages that are THE PROGRAM'S ALONE: the
+ * virtual address is the same in every program, the physical pages are not. That is what lets several programs run at once, and what makes another
+ * program's memory (and the kernel's) simply not present, as far as a program is concerned.
+ * The CPU's CR3 is switched to the program's directory while the program runs (and while the kernel serves its system calls) and back to the
+ * kernel's whenever the desktop has the CPU (as_enter / as_leave, called by apps/progwin.h). pg_cur_dir says which one is live: the pointer checks
+ * below (pg_user_ok) walk THAT one. */
+#define PG_AS_PT_MAX 24                    /* private tables per program (each covers 4 MB of the address space) */
+typedef struct {
+    u32 *dir;
+    struct { u32 idx; u32 *pt; } priv[PG_AS_PT_MAX];
+    int npriv;
+} as_t;
+
+static inline u32 *pg_pte_in(u32 *dir, u32 a) {
+    if (!dir) return 0;
+    u32 pde = dir[a >> 22];
+    if (!(pde & PG_P) || (pde & PG_PS)) return 0;
+    return (u32 *)(pde & ~0xFFFu) + ((a >> 12) & 1023u);
+}
+static int as_create(as_t *as) {
+    as->npriv = 0; as->dir = 0;
+    if (!pg_enabled) return 0;
+    u32 *d = (u32 *)mm_page_alloc();
+    if (!d) return 0;
+    for (u32 i = 0; i < 1024; i++) d[i] = pg_dir[i];
+    as->dir = d;
+    return 1;
+}
+/* The program's private table for the 4 MB region of `addr` (made on first use). 0 = not possible (a 4 MB page, no memory, too many regions). */
+static u32 *as_pt(as_t *as, u32 addr) {
+    if (!as->dir) return 0;
+    u32 idx = addr >> 22, pde = as->dir[idx];
+    if (!(pde & PG_P) || (pde & PG_PS)) return 0;
+    for (int k = 0; k < as->npriv; k++) if (as->priv[k].idx == idx) return as->priv[k].pt;
+    if (as->npriv >= PG_AS_PT_MAX) return 0;
+    u32 *pt = (u32 *)mm_page_alloc();
+    if (!pt) return 0;
+    const u32 *src = (const u32 *)(pde & ~0xFFFu);
+    for (u32 i = 0; i < 1024; i++) pt[i] = src[i];
+    as->dir[idx] = (u32)(unsigned long)pt | PG_P | PG_RW | PG_US;
+    as->priv[as->npriv].idx = idx; as->priv[as->npriv].pt = pt; as->npriv++;
+    return pt;
+}
+/* Maps the physical page `phys` at virtual `virt` in the program's space with `flags` (PG_P | PG_RW | PG_US ...). */
+static int as_map_page(as_t *as, u32 virt, u32 phys, u32 flags) {
+    u32 *pt = as_pt(as, virt);
+    if (!pt) return 0;
+    pt[(virt >> 12) & 1023u] = (phys & ~0xFFFu) | flags;
+    return 1;
+}
+/* Gives (on = 1) or takes back (on = 0) the user bit of the identity-mapped pages of [addr, addr + bytes) in the program's space (the kernel's own table is not touched). */
+static int as_user_range(as_t *as, u32 addr, u32 bytes, int on) {
+    for (u32 a = addr & ~0xFFFu; a < addr + bytes; a += 4096u) {
+        u32 *pt = as_pt(as, a);
+        if (!pt) return 0;
+        u32 *e = &pt[(a >> 12) & 1023u];
+        if (!(*e & PG_P)) continue;
+        if (on) *e |= PG_US; else *e &= ~PG_US;
+    }
+    return 1;
+}
+static void as_unmap(as_t *as, u32 addr) {                       /* the page at addr is not there for this program at all (a guard page) */
+    u32 *pt = as_pt(as, addr);
+    if (pt) pt[(addr >> 12) & 1023u] &= ~PG_P;
+}
+static void as_destroy(as_t *as) {
+    for (int k = 0; k < as->npriv; k++) mm_pages_free(as->priv[k].pt, 1);
+    as->npriv = 0;
+    if (as->dir) mm_pages_free(as->dir, 1);
+    as->dir = 0;
+}
+static inline void as_enter(as_t *as) {
+    if (!as->dir) return;
+    pg_cur_dir = as->dir;
+    __asm__ volatile ("movl %0, %%cr3" : : "r"((u32)(unsigned long)as->dir) : "memory");
+}
+static inline void as_leave(void) {
+    if (!pg_enabled) return;
+    pg_cur_dir = pg_dir;
+    __asm__ volatile ("movl %0, %%cr3" : : "r"((u32)(unsigned long)pg_dir) : "memory");
+}
+/* Is every byte of [addr, addr + len) in present user pages of the live address space (writable ones if `write`)? len 0 is always fine. Ring 0 could
+ * read anything, so this is the check that stops a program from handing the kernel a pointer into the kernel. */
+static int pg_user_ok(u32 addr, u32 len, int write) {
+    if (!len) return 1;
+    if (!pg_enabled || addr + len < addr) return 0;
+    u32 *dir = pg_cur_dir ? pg_cur_dir : pg_dir;
+    for (u32 a = addr & ~0xFFFu; a < addr + len; a += 4096u) {
+        u32 *e = pg_pte_in(dir, a);
+        if (!e || (*e & (PG_P | PG_US)) != (PG_P | PG_US) || (write && !(*e & PG_RW))) return 0;
+        if (a + 4096u < a) break;
+    }
     return 1;
 }
 

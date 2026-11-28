@@ -60,7 +60,9 @@ static int web_dns_failed = 0;
 #define WEB_URLBAR_MAXLEN 96
 static char web_urlbar_buf[WEB_URLBAR_MAXLEN + 1];
 static u32  web_urlbar_len = 0;
+static void web_urlbar_sync(void) { web_urlbar_len = tf_len(web_urlbar_buf); }   /* tf_key() calls this after every change */
 static int  web_urlbar_focused = 0;
+static tf_t web_urlbar_tf;                      /* the address bar's caret and selection (ui/textfield.h) */
 
 /* What the URL bar actually asked for, kept around so the status line /
  * "Loading ___..." text can name it instead of just saying "Loading" --
@@ -70,7 +72,7 @@ static int  web_urlbar_focused = 0;
  * the person can keep typing into, or clear, while a fetch from an
  * EARLIER submission is still in flight). */
 static char web_last_host[WEB_URLBAR_MAXLEN + 1];
-#define WEB_PATH_MAX 320                    /* request path incl. query (a search URL is long) */
+#define WEB_PATH_MAX 1024                   /* request path incl. query: redirects to signed or tracking URLs run to several hundred characters, and a cut-off address is a different (broken) address */
 static char web_last_path[WEB_PATH_MAX];
 static u16  web_last_port = 0;
 static int  web_redirects_left = 0;         /* a fetch may follow this many more redirects */
@@ -101,32 +103,54 @@ static int web_titlebar_drag_hit(int px, int py) {
 
 static inline int web_header_y(void) { return web_win.y + TITLEBAR_H + MB_H + 3; }
 
-/* URL bar row: a sunken text field spanning most of the window's width,
- * with a small "GO" button glued to its right edge -- same sunken/
- * raised bevel language as everywhere else in this UI (white/dark-gray
- * border = sunken, i.e. "you type into this", vs the raised look of the
- * GO button and title bar controls). */
-#define WEB_URLBAR_H     18
-#define WEB_GO_BTN_W     30
-static inline int web_urlbar_x(void) { return web_win.x + 3; }
-static inline int web_urlbar_y(void) { return web_header_y(); }
-static inline int web_urlbar_w(void) { return web_win.w - 6 - WEB_GO_BTN_W - 3; }
-static inline int web_go_btn_x(void) { return web_urlbar_x() + web_urlbar_w() + 3; }
+/* ---- MiniWeb's top, IE3 style: a toolbar of big buttons (32x32 icon + a label under it), the Address row, then the page; the status bar is at the bottom.
+ * One set of functions for the geometry so drawing, hit-testing, scrolling and the page layout can never disagree. ---- */
+#define WEB_TB_N        9                    /* Back Forward Stop Refresh Home Search Font Mail Edit  (Favorites and Print are left out: there is neither) */
+#define WEB_TB_LINKS    9                    /* the "Links" button of the Address row shares the button numbering */
+#define WEB_TB_BW       (FONT_CELL * 4 + 6 > 46 ? FONT_CELL * 4 + 6 : 46)   /* a toolbar button's width: a label of the system font fits (50 with the 11-pixel face) */
+#define WEB_TB_H        (38 + FONT_CELL)     /* ... and height: 3 + 32 (icon) + 1 + the label + 2 (49 with the 11-pixel face) */
+#define WEB_URLBAR_H    18
+#define WEB_ADDR_LABEL_W (FONT_CELL * 4 + 18)   /* room for the word "Address" before the field in the system font (62 with the 11-pixel face) */
+#define WEB_LINKS_W     46
+#define WEB_STATUS_H    17
+#define WEB_LOGO_W      52
+#define WEB_LINKS_POP_W 150
+#define WEB_LINKS_ROW_H 16
+static int web_tb_pressed = -1;              /* the toolbar button the mouse went down on (it fires on release), -1 = none */
+static int web_links_open = 0, web_links_was_open = 0;     /* the Links drop-down; whether it was open when the click began (a click on the button closes it) */
+static int web_about_open = 0;
+
+static inline int web_tb_y(void) { return web_header_y(); }
+static inline int web_tb_x(int i) { return web_win.x + 4 + i * WEB_TB_BW; }
+static inline int web_tb_shown(int i) { return web_tb_x(i) + WEB_TB_BW <= web_win.x + web_win.w - 3; }   /* a narrow window drops the buttons that do not fit */
+static inline int web_logo_shown(void) { return web_tb_x(WEB_TB_N) + WEB_LOGO_W + 6 <= web_win.x + web_win.w; }
+static inline int web_addr_y(void) { return web_tb_y() + WEB_TB_H + 4; }
+
+static inline int web_urlbar_x(void) { return web_win.x + 6 + WEB_ADDR_LABEL_W; }
+static inline int web_urlbar_y(void) { return web_addr_y(); }
+static inline int web_urlbar_w(void) { return web_win.w - 6 - WEB_ADDR_LABEL_W - 3 - WEB_LINKS_W - 6; }
+static inline int web_links_x(void) { return web_urlbar_x() + web_urlbar_w() + 3; }
 static int web_urlbar_hit(int px, int py) {
     return in_rect(px, py, web_urlbar_x(), web_urlbar_y(), web_urlbar_w(), WEB_URLBAR_H);
 }
-static int web_go_btn_hit(int px, int py) {
-    return in_rect(px, py, web_go_btn_x(), web_urlbar_y(), WEB_GO_BTN_W, WEB_URLBAR_H);
+/* Which toolbar button (0..8) or the Links button (9) is under the pointer; -1 = none. */
+static int web_tb_hit(int px, int py) {
+    for (int i = 0; i < WEB_TB_N; i++)
+        if (web_tb_shown(i) && in_rect(px, py, web_tb_x(i), web_tb_y(), WEB_TB_BW, WEB_TB_H)) return i;
+    if (in_rect(px, py, web_links_x(), web_urlbar_y(), WEB_LINKS_W, WEB_URLBAR_H)) return WEB_TB_LINKS;
+    return -1;
 }
-
-/* Bookmark rows now sit below the URL bar instead of right under the
- * title bar -- same WEB_SITE_ROW_H each, just offset by the bar's
- * height plus a divider's worth of breathing room. */
-static inline int web_site_row_y(int idx) { return web_urlbar_y() + WEB_URLBAR_H + 4 + idx * WEB_SITE_ROW_H; }
-static int web_site_row_hit(int px, int py, int idx) {
-    return in_rect(px, py, web_win.x + 3, web_site_row_y(idx), web_win.w - 6, WEB_SITE_ROW_H);
+/* The Links drop-down: the two ready-made sites (WEB_SITE_PYPI, WEB_SITE_GATEWAY), right-aligned under the button. */
+static inline int web_links_pop_x(void) { return web_links_x() + WEB_LINKS_W - WEB_LINKS_POP_W; }
+static inline int web_links_row_y(int i) { return web_urlbar_y() + WEB_URLBAR_H + 1 + i * WEB_LINKS_ROW_H; }
+static int web_links_item_at(int px, int py) {
+    for (int i = 0; i < WEB_SITE_COUNT; i++)
+        if (in_rect(px, py, web_links_pop_x(), web_links_row_y(i), WEB_LINKS_POP_W, WEB_LINKS_ROW_H)) return i;
+    return -1;
 }
-static inline int web_content_y(void) { return web_site_row_y(WEB_SITE_COUNT) + 3; }
+/* Top of the page body (under the Address row) and the status bar at the bottom of the window. */
+static inline int web_content_y(void) { return web_addr_y() + WEB_URLBAR_H + 4; }
+static inline int web_status_y(void) { return web_win.y + web_win.h - 3 - WEB_STATUS_H; }
 
 /* MiniWeb's site rows use two different transports on purpose: PYPI.ORG
  * goes over real HTTPS now that kernel/tls.h exists (the site redirects
@@ -268,6 +292,20 @@ static int web_looks_like_url(const char *s) {
  * logs instead of turning into a wall of %20-style noise. */
 /* Returns 1 if the WHOLE of src was encoded, 0 if it did not fit (what is in `out` is then a cut-off query: the
  * caller must not search with it). */
+/* Percent-encodes every byte >= 0x80 of a typed address's path (Hangul), in place, when it all fits; a path that does not fit is left alone. */
+static void web_pct_high(char *path, u32 sz) {
+    static const char hex[] = "0123456789ABCDEF";
+    u32 n = 0, hi = 0;
+    for (; path[n]; n++) if ((unsigned char)path[n] >= 0x80) hi++;
+    if (!hi || n + 2 * hi + 1 > sz) return;
+    u32 o = n + 2 * hi;
+    path[o] = 0;
+    for (u32 i = n; i-- > 0; ) {
+        unsigned char c = (unsigned char)path[i];
+        if (c >= 0x80) { path[--o] = hex[c & 0xF]; path[--o] = hex[c >> 4]; path[--o] = '%'; }
+        else path[--o] = (char)c;
+    }
+}
 static int web_urlencode(const char *src, char *out, u32 out_sz) {
     static const char hex[] = "0123456789ABCDEF";
     u32 oi = 0, i = 0;

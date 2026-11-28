@@ -110,3 +110,45 @@ def format_row_c_literal(row_bits, cell=CELL):
     see kernel/font.h's font_draw_char() for the matching reader."""
     val = row_bits << (16 - cell)
     return f"0x{val:04X}"
+
+
+def place_glyph_rows(entry, cell, rows, baseline_row):
+    """Like place_glyph(), but the canvas has `rows` rows (>= cell): the rows BELOW the cell's last row are kept, not thrown away. 1.1-alpha-14:
+    the cell stays square (it is the advance and the line unit everywhere), but a glyph may carry `rows - cell` extra rows under it -- the tails
+    of g j p q y and the comma -- which kernel/font.h draws below the cell. Returns (canvas, clipped_top, clipped_bottom) as place_glyph()
+    does, clipped_bottom now counting only what does not fit even in `rows`."""
+    bw, bh = entry["bw"], entry["bh"]
+    bxoff, byoff = entry["bxoff"], entry["byoff"]
+    # A glyph whose ink starts left of the cell (the tail of Galmuri14's "j" hooks one column to the left of its origin) is moved as a whole, so
+    # that no pixel falls outside the cell's columns and the shape stays intact; the same on the right edge.
+    if bxoff < 0:
+        bxoff = 0
+    if bxoff + bw > cell:
+        bxoff = max(0, cell - bw)
+    bits = decode_rows(entry)
+    canvas = [0] * rows
+    clipped_top = clipped_bottom = 0
+    top_canvas_row = baseline_row - (byoff + bh) + 1
+    for i, rowval in enumerate(bits):
+        cr = top_canvas_row + i
+        if cr < 0:
+            clipped_top += 1
+            continue
+        if cr >= rows:
+            clipped_bottom += 1
+            continue
+        shift = cell - bw - bxoff
+        canvas[cr] |= (rowval << shift) if shift >= 0 else (rowval >> -shift)
+    return canvas, clipped_top, clipped_bottom
+
+
+def descender_rows(glyphs, cell, first=0x20, last=0x7E):
+    """How many rows below the cell's last row the deepest Latin glyph of a BDF reaches (baseline on the last row)."""
+    deep = 0
+    for cp in range(first, last + 1):
+        e = glyphs.get(cp)
+        if e is None:
+            continue
+        top = (cell - 1) - (e["byoff"] + e["bh"]) + 1
+        deep = max(deep, top + e["bh"] - 1 - (cell - 1))
+    return deep

@@ -20,7 +20,7 @@
  * ============================================================ */
 
 #define UDP_HDR_LEN 8
-#define UDP_MAX_LISTENERS 4   /* DHCP client + room for whatever comes next (DNS, say) */
+#define UDP_MAX_LISTENERS 6   /* DHCP client, DNS, QUIC, and room to spare */
 
 typedef void (*udp_handler_t)(u32 src_ip, u16 src_port, const u8 *data, u16 len);
 

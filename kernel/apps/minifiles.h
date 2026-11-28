@@ -8,7 +8,7 @@
  *   | MINIFILES.MWP                                        _ [] X  |  title bar (with its icon)
  *   | File  Edit  View  Tools  Help                                |  menu bar (ui/menubar.h)
  *   | [^][+] [Copy][Cut][Paste] [x][~][PC]                         |  tool bar
- *   | All Folders      | Contents of '/docs'                       |
+ *   | All Folders      | Contents of '/home/docs'                       |
  *   | [-] MiniWin      | Name        Size    Type    Modified      |  left: the folder tree (+/- to open and close)
  *   |   [+] docs       | NEWDOC.TXT  12 B    Text    26-10-25      |  right: the folder's contents, in columns
  *   |   [+] progs      | ...                                       |
@@ -20,7 +20,7 @@
  * moved and deleted here. The Disks view (View menu) is the old DISKS tab: the IDE disks and their partitions, and INSTALL, which
  * types `os-inst <id>` into MiniShell (the one place that asks for a confirmation and prints the progress).
  *
- * Two files are special because the rest of the OS is built around slots: /docs holds what Notepad and the desktop show, /progs what
+ * Two files are special because the rest of the OS is built around slots: /home/docs holds what Notepad and the desktop show, /progs what
  * Start menu and desktop run. Changing either folder from here goes through the slot API (fs_delete_slot, prog_delete_slot) or ends
  * with fx_resync_desktop() so the desktop icons never disagree with the disk.
  *
@@ -45,12 +45,13 @@
 typedef struct { char name[FX_NAME]; int parent; u8 depth, expanded, has_kids, mount; } fx_node_t;
 typedef struct { char name[FX_NAME]; char note[12]; u32 size, stamp; u8 kind, icon, bad, dev; } fx_row_t;
 
-static fx_node_t fx_tree[FX_TREE_MAX];
+#define fx_tree ((fx_node_t *)MW_BSSX_FXTREE)   /* FX_TREE_MAX nodes, evicted from .bss (memmap.h) */
 static int  fx_tree_n = 0, fx_tree_sel = 0, fx_tscroll = 0;
 static fx_row_t *files_rows;           /* FX_ROWS_MAX rows, from the heap (sys/boot.h boot_heap_init): 11 KB that no longer sit in .bss */
 static int  files_row_count = 0, files_sel = -1, files_scroll = 0;
 static char fx_cwd[VFS_PATH_MAX] = "/";
 static int fx_cwd_is(const char *p);
+static const char *pm_help(void);          /* ui/ctxmenu.h: the help line of the right-click menu item under the pointer, or 0 */
 /* The old DISKS view is gone (1.1-alpha-12): the disks and their partitions are what /mnt shows now, so "Disks view" simply means
  * "the current folder is /mnt". Mounted partitions inside it open as folders; the others are mounted from the tool bar. */
 #define fx_view_disks (fx_cwd_is("/mnt"))
@@ -66,7 +67,8 @@ static char fx_clip[VFS_PATH_MAX];                   /* Copy / Cut: the path of 
 static int  fx_clip_cut = 0;
 static int  fx_edit = 0, fx_edit_len = 0;            /* an inline rename is open on the selected row */
 static char fx_edit_buf[FX_NAME];
-static char fx_saved[FX_SAVED_MAX][VFS_PATH_MAX];
+static tf_t fx_tf;                                   /* the rename box's caret and selection (ui/textfield.h) */
+#define fx_saved ((char (*)[VFS_PATH_MAX])MW_BSSX_FXSAVED)   /* FX_SAVED_MAX paths, evicted from .bss (memmap.h) */
 static u32  fx_free_kb_cache[VFS_MAX_VOLS];
 static u8   fx_free_ok[VFS_MAX_VOLS];
 static int  fx_started = 0;
@@ -405,10 +407,20 @@ static void fx_row_path(const fx_row_t *r, char *out) {
     append_str(out, &l, VFS_PATH_MAX, r->name);
 }
 static int fx_cwd_is(const char *p) { return fx_namecmp(fx_cwd, p) == 0; }
+/* MiniFiles always works as a USER: the system directories (/boot /dev /etc /bin /lib /sys /proc /var, and the top level itself) can be looked at
+ * here but not changed -- that takes `root` in the terminal (vfs.h: vfs_priv). 1 = the open folder is one of those. */
+static int fx_cwd_ro(void) {
+    char p[VFS_PATH_MAX]; u32 l = 0; p[0] = 0;
+    append_str(p, &l, sizeof p, fx_cwd);
+    if (!(fx_cwd[0] == '/' && fx_cwd[1] == 0)) kstrcpy_append(p, &l, sizeof p, '/');
+    append_str(p, &l, sizeof p, "x");
+    return vfs_may_change(p) == MWFS_E_RO;
+}
 /* the folders the system itself stands on */
 static int fx_protected(const fx_row_t *r) {
     if (fx_cwd_is("/mnt")) return 1;
-    if (fx_cwd_is("/") && (!fx_namecmp(r->name, "docs") || !fx_namecmp(r->name, "progs") || !fx_namecmp(r->name, "mnt") || !fx_namecmp(r->name, "sys"))) return 1;
+    if (fx_cwd_is("/")) return 1;                              /* every top-level folder is part of the system's tree */
+    if (fx_cwd_is("/home") && (!fx_namecmp(r->name, "docs") || !fx_namecmp(r->name, "dwns") || !fx_namecmp(r->name, "start"))) return 1;
     return 0;
 }
 static void fx_resync_desktop(void) {
@@ -550,7 +562,7 @@ static void fx_install_row(int ri) {
     if (r->bad) {                                               /* say WHY, in a sentence */
         if (r->note[0] == 'R') files_set_msg("That is where MiniWin runs from.");
         else if (r->note[0] == 'E') files_set_msg("Pick a logical partition inside it.");
-        else if (r->note[0] == 'T') files_set_msg("Too small: needs at least 1 MB.");
+        else if (r->note[0] == 'T') files_set_msg("Too small: needs at least 1440 KB.");
         else files_set_msg("Cannot install there.");
         return;
     }
@@ -580,8 +592,8 @@ static void fx_open_row(int ri) {
         files_set_msg(why ? why : "Started in a window.");
         return;
     }
-    int slot = fx_cwd_is("/docs") ? fs_find_by_name(r->name) : -1;
-    if (slot < 0) { files_set_msg("Only files in /docs open in Notepad."); return; }
+    int slot = fx_cwd_is("/home/docs") ? fs_find_by_name(r->name) : -1;
+    if (slot < 0) { files_set_msg("Only files in /home/docs open in Notepad."); return; }
     open_document_slot(slot);                                    /* sets the desktop status line itself */
     files_set_msg("Opened in Notepad.");
 }
@@ -596,6 +608,7 @@ static void fx_delete_action(void) {
     if (fx_view_disks) return;
     if (files_sel < 0 || files_sel >= files_row_count) { files_set_msg("Select a file first."); return; }
     fx_row_t *r = &files_rows[files_sel];
+    if (fx_cwd_ro()) { files_set_msg(mwfs_err_text(MWFS_E_RO)); return; }
     if (fx_protected(r)) { files_set_msg("The system needs that folder."); return; }
     if (fx_armed != files_sel) {                                 /* first click: arm */
         fx_armed = files_sel;
@@ -607,7 +620,7 @@ static void fx_delete_action(void) {
     }
     char p[VFS_PATH_MAX]; fx_row_path(r, p);
     int e = MWFS_OK, keep = files_sel;
-    if (r->kind == FK_FILE && fx_cwd_is("/docs")) {
+    if (r->kind == FK_FILE && fx_cwd_is("/home/docs")) {
         int slot = fs_find_by_name(r->name);
         if (slot >= 0 && find_notepad_bound_to(slot) >= 0) { files_set_msg("It is open in Notepad."); fx_armed = -1; return; }
         if (slot >= 0) { if (!fs_delete_slot(slot)) e = MWFS_E_IO; } else e = vfs_rm(p);
@@ -620,9 +633,17 @@ static void fx_delete_action(void) {
     if (e == MWFS_OK) files_set_msg("Deleted."); else files_set_msg(mwfs_err_text(e));
 }
 
+/* Opens the inline rename box on `name`, the whole name selected (typing replaces it, like Explorer). */
+static void fx_tf_sync(void) { fx_edit_len = (int)tf_len(fx_edit_buf); }          /* the IME / a key changed the text: refresh the length */
+static void fx_edit_open(const char *name) {
+    fx_edit = 1; fx_edit_len = 0; fx_edit_buf[0] = 0;
+    for (int i = 0; name[i] && fx_edit_len < FX_NAME - 1; i++) { fx_edit_buf[fx_edit_len++] = name[i]; fx_edit_buf[fx_edit_len] = 0; }
+    tf_select_all(&fx_tf, fx_edit_buf); fx_tf.scroll = 0;
+}
 static void fx_new_folder(void) {
     if (fx_view_disks) return;
     if (fx_cwd_is("/mnt")) { files_set_msg("Mount a partition there instead."); return; }
+    if (fx_cwd_ro()) { files_set_msg(mwfs_err_text(MWFS_E_RO)); return; }
     char name[FX_NAME], p[VFS_PATH_MAX];
     for (int n = 1; n < 100; n++) {
         u32 l = 0; name[0] = 0;
@@ -639,16 +660,15 @@ static void fx_new_folder(void) {
     if (e != MWFS_OK) { files_set_msg(mwfs_err_text(e)); return; }
     fx_after_change(name);
     if (files_sel >= 0) {                                        /* like Windows: the new folder is ready to be named */
-        fx_edit = 1; fx_edit_len = 0; fx_edit_buf[0] = 0;
-        for (int i = 0; name[i] && fx_edit_len < FX_NAME - 1; i++) { fx_edit_buf[fx_edit_len++] = name[i]; fx_edit_buf[fx_edit_len] = 0; }
+        fx_edit_open(name);
     }
 }
 static void fx_begin_rename(void) {
     if (fx_view_disks || files_sel < 0 || files_sel >= files_row_count) { files_set_msg("Select something first."); return; }
     fx_row_t *r = &files_rows[files_sel];
+    if (fx_cwd_ro()) { files_set_msg(mwfs_err_text(MWFS_E_RO)); return; }
     if (fx_protected(r)) { files_set_msg("The system needs that folder."); return; }
-    fx_edit = 1; fx_edit_len = 0; fx_edit_buf[0] = 0;
-    for (int i = 0; r->name[i] && fx_edit_len < FX_NAME - 1; i++) { fx_edit_buf[fx_edit_len++] = r->name[i]; fx_edit_buf[fx_edit_len] = 0; }
+    fx_edit_open(r->name);
 }
 static void fx_commit_rename(void) {
     if (!fx_edit) return;
@@ -661,7 +681,7 @@ static void fx_commit_rename(void) {
     kstrcpy(newname, fx_edit_buf, sizeof newname);
     fx_row_path(r, from);
     fx_row_t tmp; kstrcpy(tmp.name, newname, FX_NAME); fx_row_path(&tmp, to);
-    if (r->kind == FK_FILE && fx_cwd_is("/docs")) { int slot = fs_find_by_name(r->name); if (slot >= 0 && find_notepad_bound_to(slot) >= 0) { files_set_msg("It is open in Notepad."); return; } }
+    if (r->kind == FK_FILE && fx_cwd_is("/home/docs")) { int slot = fs_find_by_name(r->name); if (slot >= 0 && find_notepad_bound_to(slot) >= 0) { files_set_msg("It is open in Notepad."); return; } }
     vfs_node_t nd;
     if (vfs_stat(to, &nd) == MWFS_OK) { files_set_msg("That name is already used."); return; }
     int e = vfs_mv(from, to);
@@ -672,6 +692,7 @@ static void fx_commit_rename(void) {
 static void fx_copy_action(int cut) {
     if (fx_view_disks || files_sel < 0 || files_sel >= files_row_count) { files_set_msg("Select a file first."); return; }
     fx_row_t *r = &files_rows[files_sel];
+    if (cut && fx_cwd_ro()) { files_set_msg(mwfs_err_text(MWFS_E_RO)); return; }
     if (cut && fx_protected(r)) { files_set_msg("The system needs that folder."); return; }
     if (!cut && r->kind == FK_DIR) { files_set_msg("Folders can be moved (Cut), not copied."); return; }
     fx_row_path(r, fx_clip); fx_clip_cut = cut;
@@ -681,6 +702,7 @@ static void fx_paste_action(void) {
     if (fx_view_disks) return;
     if (!fx_clip[0]) { files_set_msg("Nothing to paste."); return; }
     if (fx_cwd_is("/mnt")) { files_set_msg("Cannot paste into /mnt."); return; }
+    if (fx_cwd_ro()) { files_set_msg(mwfs_err_text(MWFS_E_RO)); return; }
     int n = 0, last = 0; while (fx_clip[n]) { if (fx_clip[n] == '/') last = n; n++; }
     fx_row_t tmp; kstrcpy(tmp.name, fx_clip + last + 1, FX_NAME);
     char to[VFS_PATH_MAX]; fx_row_path(&tmp, to);
@@ -763,7 +785,19 @@ static void fx_btn_fire(int b) {
 /* ---------------------------------------------------------------- menus */
 #define FILES_MENU_N 5
 static const mb_menu_t files_menus[FILES_MENU_N] = {
-    { { "File", "\xed\x8c\x8c\xec\x9d\xbc" }, 6, { { "Open", "\xec\x97\xb4\xea\xb8\xb0" }, { "New Folder", "\xec\x83\x88\x20\xed\x8f\xb4\xeb\x8d\x94" }, { "Rename", "\xec\x9d\xb4\xeb\xa6\x84\x20\xeb\xb0\x94\xea\xbe\xb8\xea\xb8\xb0" }, { "Delete", "\xec\x82\xad\xec\xa0\x9c" }, { "Refresh", "\xec\x83\x88\xeb\xa1\x9c\x20\xea\xb3\xa0\xec\xb9\xa8" }, { "Close window", "\xec\xb0\xbd\x20\xeb\x8b\xab\xea\xb8\xb0" } } },
+    { { "File", "파일" }, 12, {
+        { "Open", "열기", MBF_BOLD, "Opens the selected item." },
+        { "Explore", "탐색", MBF_OFF, "Opens the selected folder in a tree view." },
+        { "Find...", "찾기...", MBF_OFF, "Searches for files and folders." },
+        { "Copy Disk...", "디스크 복사...", MBF_SEP | MBF_OFF, "Copies one disk onto another." },
+        { "Add to Zip", "압축하기", MBF_OFF, "Adds the selected items to a Zip file." },
+        { "Format...", "포맷...", MBF_SEP | MBF_OFF, "Formats the selected disk." },
+        { "New Folder", "새 폴더", MBF_SEP, "Creates a new folder in this folder." },
+        { "Create Shortcut", "바로 가기 만들기", MBF_OFF, "Creates a shortcut to the selected item." },
+        { "Delete", "삭제", 0, "Deletes the selected items." },
+        { "Rename", "이름 바꾸기", 0, "Renames the selected item." },
+        { "Properties", "속성", MBF_SEP | MBF_OFF, "Shows the properties of the selected item." },
+        { "Close", "닫기", MBF_SEP, "Closes this window." } } },
     { { "Edit", "\xed\x8e\xb8\xec\xa7\x91" }, 3, { { "Copy", "\xeb\xb3\xb5\xec\x82\xac" }, { "Cut", "\xec\x9e\x98\xeb\x9d\xbc\xeb\x82\xb4\xea\xb8\xb0" }, { "Paste", "\xeb\xb6\x99\xec\x97\xac\xeb\x84\xa3\xea\xb8\xb0" } } },
     { { "View", "\xeb\xb3\xb4\xea\xb8\xb0" }, 6, { { "Folders", "\xed\x8f\xb4\xeb\x8d\x94" }, { "Disks", "\xeb\x94\x94\xec\x8a\xa4\xed\x81\xac" }, { "By Name", "\xec\x9d\xb4\xeb\xa6\x84\xec\x88\x9c" }, { "By Size", "\xed\x81\xac\xea\xb8\xb0\xec\x88\x9c" }, { "By Type", "\xec\xa2\x85\xeb\xa5\x98\xec\x88\x9c" }, { "By Date", "\xeb\x82\xa0\xec\xa7\x9c\xec\x88\x9c" } } },
     { { "Tools", "\xeb\x8f\x84\xea\xb5\xac" }, 4, { { "Mount", "\xeb\xa7\x88\xec\x9a\xb4\xed\x8a\xb8" }, { "Unmount", "\xeb\xa7\x88\xec\x9a\xb4\xed\x8a\xb8\x20\xed\x95\xb4\xec\xa0\x9c" }, { "Install MiniWin", "\x4d\x69\x6e\x69\x57\x69\x6e\x20\xec\x84\xa4\xec\xb9\x98" }, { "MiniShell here", "\xec\x97\xac\xea\xb8\xb0\xec\x84\x9c\x20\x4d\x69\x6e\x69\x53\x68\x65\x6c\x6c" } } },
@@ -772,11 +806,10 @@ static const mb_menu_t files_menus[FILES_MENU_N] = {
 static void files_menu_action(int menu, int item) {
     if (menu == 0) {
         if (item == 0) fx_open_row(files_sel);
-        else if (item == 1) fx_new_folder();
-        else if (item == 2) fx_begin_rename();
-        else if (item == 3) fx_delete_action();
-        else if (item == 4) { fx_refresh_all(); files_set_msg("Refreshed."); }
-        else { files_win.open = 0; win_z_remove(WIN_ID_FILES); }
+        else if (item == 6) fx_new_folder();
+        else if (item == 8) fx_delete_action();
+        else if (item == 9) fx_begin_rename();
+        else if (item == 11) { files_win.open = 0; win_z_remove(WIN_ID_FILES); }
     } else if (menu == 1) {
         if (item == 0) fx_copy_action(0); else if (item == 1) fx_copy_action(1); else fx_paste_action();
     } else if (menu == 2) {
@@ -794,12 +827,17 @@ static void files_menu_action(int menu, int item) {
 /* ---------------------------------------------------------------- input */
 /* A click inside the window's content (the caller has already handled the title-bar buttons, the menu bar, dragging and the
  * scroll bars). */
+/* Is (px, py) on the inline rename box of the selected row? */
+static int fx_rename_hit(int px, int py) {
+    if (!fx_edit) return 0;
+    int ry = files_list_y() + 2 + (files_sel - files_scroll) * FX_ROW_H;
+    fx_cols_t c; fx_cols(&c);
+    return in_rect(px, py, files_list_x() + 2, ry, c.name_end - files_list_x(), FX_ROW_H);
+}
 static void files_click(int mx_, int my_, u32 now, u32 dbl_window) {
     if (fx_edit) {                                               /* a click anywhere ends the rename (Windows does the same) */
-        int ry = files_list_y() + 2 + (files_sel - files_scroll) * FX_ROW_H;
-        fx_cols_t c; fx_cols(&c);
-        if (!in_rect(mx_, my_, files_list_x() + 2, ry, c.name_end - files_list_x(), FX_ROW_H)) fx_commit_rename();
-        else return;
+        if (!fx_rename_hit(mx_, my_)) fx_commit_rename();
+        else { tf_mouse_down(&fx_tf, fx_edit_buf, TF_NAME, mx_, keyboard_shift_held()); return; }   /* a click in the box moves the caret */
     }
     int b = fx_btn_hit(mx_, my_);
     if (b >= 0) { fx_btn_pressed = b; return; }
@@ -857,10 +895,9 @@ static void files_release(int mx_, int my_) {
 /* Keyboard (the window has focus): arrows move, Enter opens, Backspace / Left goes up; while renaming, typing edits the name. */
 static void files_key(int k) {
     if (fx_edit) {
-        if (k == '\n') fx_commit_rename();
-        else if (k == 27) fx_edit = 0;
-        else if (k == '\b') { if (fx_edit_len > 0) fx_edit_buf[--fx_edit_len] = 0; }
-        else if (k >= 32 && k < 127 && fx_edit_len < FX_NAME - 1) { fx_edit_buf[fx_edit_len++] = (char)k; fx_edit_buf[fx_edit_len] = 0; }
+        if (k == '\n') { tf_ime_flush(); fx_commit_rename(); }
+        else if (k == 27) { tf_ime_flush(); fx_edit = 0; }
+        else { tf_key(&fx_tf, fx_edit_buf, sizeof fx_edit_buf, TF_NAME, k, fx_tf_sync); }   /* caret, selection, clipboard, Hangul IME: ui/textfield.h */
         return;
     }
     if (k == KEY_UP) { if (files_sel > 0) fx_select(files_sel - 1); else if (files_sel < 0 && files_row_count) fx_select(0); files_ensure_visible(); }
@@ -911,6 +948,7 @@ static void draw_files_window(void) {
         }
     }
 
+    bb_clip_set(wx + 3, fx_body_y(), ww - 6, fx_body_h());       /* a very low window must not draw its panes over the status bar and the desktop */
     /* ---- the folder tree (shown in /mnt too: the mounted volumes are its children) ---- */
     {
         int tx = fx_tree_x(), tw = fx_tree_w(), ty = fx_tl_y(), th = fx_tl_h();
@@ -964,10 +1002,9 @@ static void draw_files_window(void) {
         int nw = 0; while (r->name[nw]) nw++;
         nw *= FONT_CELL; if (nw > nroom) nw = nroom;
         if (fx_edit && sel) {                                    /* the inline rename box */
-            ui_field(nx - 3, ry, nroom + 4 < 60 ? 60 : nroom + 4, FX_ROW_H, TH_FIELD, 1);
-            fx_text_clip(nx, ty, fx_edit_buf, nroom, TH_FIELD_TEXT);
-            int cx = nx + FONT_CELL * fx_edit_len;
-            if (cx + 2 < nx + nroom) bb_fillrect(cx, ty, 2, FONT_CELL, TH_FIELD_TEXT);
+            int fw = nroom + 4 < 60 ? 60 : nroom + 4;
+            ui_field(nx - 3, ry, fw, FX_ROW_H, TH_FIELD, 1);
+            tf_draw(&fx_tf, fx_edit_buf, TF_NAME, nx, ty, fw - 6, 0, 1, TH_FIELD_TEXT);   /* kerned text, selection and caret (ui/textfield.h) */
         } else {
             u32 fg = TH_FIELD_TEXT;
             if (sel) { bb_fillrect(nx - 2, ry + 1, nw + 4, FX_ROW_H - 2, TH_ACCENT); fg = TH_TEXT_INVERSE; }
@@ -988,19 +1025,24 @@ static void draw_files_window(void) {
         }
     }
     if (files_row_count > vis) sb_draw(WIN_ID_FILES);             /* the scroll bar (ui/scrollbar.h) */
+    bb_clip_off();
 
     /* ---- status bar: [message or "N object(s)"] [size of the selection or of the folder] [free space] ---- */
     {
         int sy = files_status_y(), sx = wx + 4, sw = ww - 8;
-        char a[64], bq[32], fq[32]; u32 al = 0, bl = 0, fl = 0; a[0] = bq[0] = fq[0] = 0;
+        char a[96], bq[32], fq[32]; u32 al = 0, bl = 0, fl = 0; a[0] = bq[0] = fq[0] = 0;
         int sel_ok = files_sel >= 0 && files_sel < files_row_count;
-        if (files_msg[0]) append_str(a, &al, sizeof a, files_msg);
+        const char *help = mb_hover_help(WIN_ID_FILES, wx, wy, files_menus, FILES_MENU_N);   /* a menu item under the pointer explains itself here */
+        if (!help) help = pm_help();
+        if (help) append_str(a, &al, sizeof a, help);
+        else if (files_msg[0]) append_str(a, &al, sizeof a, files_msg);
         else if (sel_ok && !fx_view_disks && files_rows[files_sel].kind == FK_FILE) {
             fx_fmt_stamp(a, &al, sizeof a, files_rows[files_sel].stamp);
         } else {
             u32 cnt = fx_view_disks ? (u32)files_row_count : fx_ndirs + fx_nfiles;
             append_uint(a, &al, sizeof a, (int)cnt); append_str(a, &al, sizeof a, " object(s)");
             if (fx_truncated) append_str(a, &al, sizeof a, "+");
+            if (fx_cwd_ro()) append_str(a, &al, sizeof a, " - read-only");
         }
         if (!fx_view_disks) {
             if (sel_ok && files_rows[files_sel].kind == FK_FILE) fx_fmt_bytes(bq, &bl, sizeof bq, files_rows[files_sel].size);
@@ -1012,7 +1054,7 @@ static void draw_files_window(void) {
                 if (kb >= 1024) { append_uint(fq, &fl, sizeof fq, (int)(kb / 1024)); append_str(fq, &fl, sizeof fq, " MB"); } else { append_uint(fq, &fl, sizeof fq, (int)kb); append_str(fq, &fl, sizeof fq, " KB"); }
             }
         }
-        int wide = sw >= 420 && !files_msg[0];                      /* a message gets the whole bar: it is the thing to read */
+        int wide = sw >= 420 && !files_msg[0] && !help;                      /* a message gets the whole bar: it is the thing to read */
         int fw = fq[0] && wide ? font_width_k(fq) + 10 : 0, mw = bq[0] && wide ? font_width_k(bq) + 10 : 0;
         int aw = sw - fw - mw - (fw ? 2 : 0) - (mw ? 2 : 0);
         ui_readout(sx, sy, aw, 14, 0); fx_text_clip(sx + 4, sy + 1, a, aw - 8, TH_TEXT);

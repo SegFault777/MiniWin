@@ -16,23 +16,29 @@
  * Notepad's windows, the desktop icons and MiniFiles' rows keep pointing at "document 3" the way they always did, while the
  * bytes live in ordinary files you can also reach with ls/cat/cp/mv in MiniShell.
  *
- * Disk layout (LBA = sector, 512 bytes; the install image is exactly 1 MB = 2048 sectors):
+ * Disk layout (LBA = sector, 512 bytes; the install image is exactly 1440 KB = 2880 sectors, one 1.44 MB floppy):
  *   LBA 0        boot sector (stage 1, boot/boot.asm)
  *   LBA 1-4      stage 2 (boot/stage2.asm: kernel loading, VBE mode search, A20, GDT, the jump to protected mode)
  *   LBA 5-1028   the kernel (512 KB budget; boot/stage2.asm's KERNEL_CHUNKS is the loader's side of this number)
  *   LBA 1029-1732 the icon catalog: 64 icons x 11 sectors (header + 32x32 RGBA + 16x16 RGBA), written offline by
  *                tools/install_icons.py -- nothing in the running OS ever writes it
- *   LBA 1733-2047 the ROOT VOLUME, "/": an MWFS of 315 sectors in the stock image, holding /docs, /progs, /mnt and /sys.
+ *   LBA 1733-2372 the FONT PACK (1.1-alpha-14, MW_FONT_LBA, 640 sectors): the glyph tables of the faces the OS can draw with --
+ *                Galmuri11 first (the default; the kernel no longer carries it), then, on the full image, Galmuri7 / 9 / 14 and
+ *                Galmuri11 Bold. Format and tools: tools/gen_font_pack.py; reader: kernel/fontpack.h. The floppy image and a plain
+ *                build have only Galmuri11 in it (the rest of the region is zero). Being in the system area, os-inst copies it.
+ *   LBA 2373-2879 the ROOT VOLUME, "/": an MWFS of 507 sectors in the stock image, holding the directory tree of vfs.h (/home/docs, /progs, /etc, ...).
  *                os-inst gives an installation on a bigger partition a root volume that fills the rest of the partition.
- * Every sector from LBA 1 to LBA 2047 is spoken for; build.sh checks that the kernel budget, the catalog and the root
+ * Every sector from LBA 1 to LBA 2879 is spoken for; build.sh checks that the kernel budget, the catalog and the root
  * volume really do follow one another with no overlap. */
-#define MW_ROOTFS_LBA          1733u         /* relative to the installation's first sector */
-#define MW_ROOTFS_STOCK_SECTORS 315u         /* what the stock 1 MB image has left after the catalog */
+#define MW_FONT_LBA            1733u         /* the font pack (tools/gen_font_pack.py); relative to the installation's first sector */
+#define MW_FONT_SECTORS         640u
+#define MW_ROOTFS_LBA          2373u         /* relative to the installation's first sector */
+#define MW_ROOTFS_STOCK_SECTORS 507u         /* what the stock 1440 KB image has left after the font pack (1.1-alpha-14: was 315 in a 1344 KB image, which the SDK examples filled) */
 
 #define FS_MAX_FILE_BYTES  4096              /* a document: what Notepad's buffer holds. Bigger files are fine in the filesystem, just not in Notepad */
 #define FS_MAX_FILES       64                /* how many documents the desktop/Notepad/MiniFiles index (more can exist; ls shows all) */
 #define FS_NAME_MAXLEN     MWFS_NAME_MAX
-#define PROG_MAX_BYTES     32768             /* a loadable program file (kernel/mwp.h): code + the optional icon/title trailer (tools/mwp_pack.py); the loader's RAM slot is 60 KB */
+#define PROG_MAX_BYTES     61440             /* a loadable program file (kernel/mwp.h): code + data + the optional icon/title trailer (tools/mwp_pack.py) = the loader's whole RAM slot, 60 KB (SDK 3.0; was 32 KB) */
 #define PROG_MAX_SLOTS     32
 #define PROG_NAME_MAXLEN   24
 
@@ -58,7 +64,7 @@ static inline int fs_boot_mount(void) {
     return vfs_mount_root(blk_boot_dev, blk_boot_base + MW_ROOTFS_LBA, region);
 }
 
-/* ============================================================ documents: /docs, as slots */
+/* ============================================================ documents: /home/docs, as slots */
 static struct { u8 used; u32 ino, len; } fs_doc_tab[FS_MAX_FILES];
 static char fs_doc_names[FS_MAX_FILES][FS_NAME_MAXLEN + 1];          /* the name of a used slot, or a name reserved for a save in progress */
 
@@ -68,11 +74,9 @@ static const char *fs_doc_name(int slot) {
 static inline mwfs_vol_t *fs_root(void) { return vfs_is_root_ok() ? &vfs_vols[0] : 0; }
 static inline int fs_dir_ino(const char *name, u32 *ino) {
     mwfs_vol_t *v = fs_root();
-    u8 t;
     if (!v) return 0;
-    int e = mwfs_dir_lookup(v, MWFS_ROOT_INO, name, ino, &t);
-    if (e == MWFS_E_NOENT) { u32 n; if (mwfs_mkdir(v, MWFS_ROOT_INO, name, &n) == MWFS_OK) { *ino = n; return 1; } return 0; }
-    return e == MWFS_OK && t == MWFS_T_DIR;
+    const char *path = mwfs_name_eq(name, "docs") ? "home/docs" : name;        /* documents live in /home/docs, programs in /progs */
+    return vfs_layout_dir(v, path, ino) == MWFS_OK;                             /* found, or made if it was missing */
 }
 
 /* Re-reads /docs into the slot index. Slots keep their number as long as their file keeps its name; new files take free slots. */
@@ -283,7 +287,7 @@ static inline int prog_delete_slot(int slot) {
  * ============================================================ */
 #define ICON_BASE_LBA        1029
 #define ICON_SLOT_SECTORS    11    /* 1 header + 8 data (32x32) + 2 data (16x16) */
-#define ICON_MAX_SLOTS       64    /* the "lite" icon set (tools/icon_sets/lite.txt, 45 icons) leaves 19 free; the bundle has 74 usable icons -- see the full set */
+#define ICON_MAX_SLOTS       64    /* the "lite" icon set (tools/icon_sets/lite.txt, 55 icons) leaves 9 free; the bundle has 74 usable icons -- see the full set */
 #define ICON_NAME_MAXLEN     28    /* e.g. "PERSONALIZATION_OR_DISPLAY" (26) -- the header sector has room for far more */
 
 #define ICON_32_BYTES  (32 * 32 * 4)  /* 4096 bytes -- exactly 8 sectors, no padding */

@@ -66,6 +66,12 @@ nasm -f elf32 kernel/kentry.asm -o $BUILD/kentry.o
 
 THEME_FLAG="-DMW_THEME_FILE=\\\"ui/themes/${THEME:-classic}.h\\\""   # (the compile line below goes through eval, which eats one level of quotes)
 [ -f "kernel/ui/themes/${THEME:-classic}.h" ] || { echo "ERROR: no such theme: kernel/ui/themes/${THEME:-classic}.h"; exit 1; }
+echo "[2b] Building the classic-program runtime (kernel/compat_rt.c: programs built before ring 3 run in ring 3 through it)..."
+gcc -m32 -ffreestanding -fno-pie -fno-stack-protector -nostdlib -nostdinc -Os -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections \
+    -Isdk/include -c kernel/compat_rt.c -o $BUILD/compat_rt.o || exit 1
+ld -m elf_i386 -T kernel/compat_link.ld --gc-sections -o $BUILD/compat_rt.elf $BUILD/compat_rt.o || exit 1
+objcopy -O binary $BUILD/compat_rt.elf $BUILD/compat_rt.bin
+python3 tools/gen_compat_rt.py $BUILD/compat_rt.elf $BUILD/compat_rt.bin kernel/compat_rt_blob.h || exit 1
 echo "[3/5] Compiling C kernel..."
 # -Os over -O1: this kernel's bottleneck has never been CPU cycles (it's
 # a GUI polling a mouse a few thousand times a second, not folding
@@ -75,13 +81,18 @@ echo "[3/5] Compiling C kernel..."
 # section so the --gc-sections pass below can actually find and discard
 # the ones nothing calls (see the comment in kernel/link.ld for why the
 # wildcard patterns there matter just as much as these two flags do).
-eval gcc -m32 -ffreestanding -fno-pie -fno-stack-protector -nostdlib -nostdinc \
+# -mpreferred-stack-boundary=2: gcc's i386 default keeps the stack 16-byte aligned for SSE, which this kernel never
+# uses (no xmm/movaps anywhere in kernel.o), and pays for with padding before and after nearly every call. 4-byte
+# alignment is what the i386 ABI actually requires (the Linux i386 kernel is built the same way) and shrinks the image
+# by about 6 KB -- room the boot budget (512 KB, 4 KB page granularity before .data) no longer had.
+eval gcc -m32 -ffreestanding -fno-pie -fno-stack-protector -nostdlib -nostdinc -mpreferred-stack-boundary=2 \
     -Wall -Wextra -Os -Ikernel -ffunction-sections -fdata-sections $THEME_FLAG $EXTRA_CFLAGS -c kernel/kernel.c -o $BUILD/kernel.o
 
 echo "[4/5] Linking kernel..."
 ld -m elf_i386 -T kernel/link.ld -nostdlib --gc-sections \
     -o $BUILD/kernel.elf $BUILD/kentry.o $BUILD/kernel.o
 objcopy -O binary $BUILD/kernel.elf $BUILD/kernel.bin
+python3 tools/pack_kernel.py $BUILD/kernel.bin $BUILD/kernel.packed      # what goes on the disk: boot/stage2.asm unpacks it to 0x900000
 
 # The kernel's .bss (all its uninitialized globals -- the NIC ring
 # buffers, the framebuffer backbuffer, the network stack's tables, all
@@ -95,35 +106,28 @@ objcopy -O binary $BUILD/kernel.elf $BUILD/kernel.bin
 # of "works nine times out of ten, then DHCP just stops replying for no
 # visible reason" bug this check exists to catch before it ships instead
 # of during a late-night debugging session.
-echo "[4.5/5] Checking .bss doesn't collide with the stack..."
-STACK_BASE=$(grep -oP 'mov\s+esp,\s*\K0x[0-9A-Fa-f]+' boot/stage2.asm | head -1)
-STACK_GUARD_BYTES=4096   # don't just barely avoid the collision -- leave the
-                         # stack itself some breathing room to actually recurse
+echo "[4.5/5] Checking the kernel (code + data + .bss) fits its region..."
+# 1.1-alpha-14: the kernel runs at MW_KERNEL_BASE (0x900000) and may use everything up to MW_KERNEL_END, where the memory manager's heap begins
+# (kernel/memmap.h; mm.h's MW_MM_FIRST_ADDR is the same address). Its stack is elsewhere (MW_STACK_TOP), so this is the only collision left to catch.
+KERNEL_END=$(grep -oP '#define\s+MW_KERNEL_END\s+\K0x[0-9A-Fa-f]+' kernel/memmap.h)
+KERNEL_BASE_LD=$(grep -oP '\.\s*=\s*\K0x[0-9A-Fa-f]+' kernel/link.ld | head -1)
+KERNEL_BASE_H=$(grep -oP '#define\s+MW_KERNEL_BASE\s+\K0x[0-9A-Fa-f]+' kernel/memmap.h)
+MM_FIRST=$(grep -oP '#define\s+MW_MM_FIRST_ADDR\s+\K0x[0-9A-Fa-f]+' kernel/mm.h)
+STAGE_RUN=$(grep -oP 'KERNEL_RUN_ADDR\s+equ\s+\K0x[0-9A-Fa-f]+' boot/stage2.asm)
 BSS_VMA_HEX=$(objdump -h $BUILD/kernel.elf | awk '/\.bss/ { print "0x" $4 }')
 BSS_SIZE_HEX=$(objdump -h $BUILD/kernel.elf | awk '/\.bss/ { print "0x" $3 }')
-python3 - "$STACK_BASE" "$STACK_GUARD_BYTES" "$BSS_VMA_HEX" "$BSS_SIZE_HEX" <<'EOF'
+python3 - "$KERNEL_BASE_LD" "$KERNEL_BASE_H" "$STAGE_RUN" "$KERNEL_END" "$MM_FIRST" "$BSS_VMA_HEX" "$BSS_SIZE_HEX" <<'EOF'
 import sys
-stack_base = int(sys.argv[1], 16)
-guard = int(sys.argv[2])
-bss_vma = int(sys.argv[3], 16)
-bss_size = int(sys.argv[4], 16)
-bss_end = bss_vma + bss_size
-budget = stack_base - guard
-print(f"  .bss spans     0x{bss_vma:06X} - 0x{bss_end:06X} ({bss_size} bytes)")
-print(f"  stack starts at 0x{stack_base:06X} (guard: {guard} bytes -> budget 0x{budget:06X})")
-if bss_end > budget:
-    print(f"ERROR: .bss ends {bss_end - budget} bytes past the stack safety "
-          f"margin. The kernel's global variables (NIC buffers, the VGA "
-          f"backbuffer, the network stack's tables, etc.) now grow high "
-          f"enough to collide with the stack that starts at 0x{stack_base:06X} "
-          f"-- the stack would silently overwrite globals living at the top "
-          f"of .bss the moment call depth got even a little deep. Fix by "
-          f"shrinking something in .bss (check `nm --size-sort -S` output "
-          f"for the biggest offenders) or by moving the stack base higher "
-          f"in boot/boot.asm (and confirming that address is still safely "
-          f"inside usable conventional memory).")
-    sys.exit(1)
-print(f"  OK -- {budget - bss_end} bytes of headroom before the guard band")
+ld, mh, st, end, mm, vma, size = [int(a, 16) for a in sys.argv[1:8]]
+if not (ld == mh == st):
+    print(f"ERROR: the kernel's address is not the same everywhere: link.ld 0x{ld:X}, memmap.h MW_KERNEL_BASE 0x{mh:X}, boot/stage2.asm KERNEL_RUN_ADDR 0x{st:X}"); sys.exit(1)
+if mm != end:
+    print(f"ERROR: mm.h's MW_MM_FIRST_ADDR (0x{mm:X}) must be memmap.h's MW_KERNEL_END (0x{end:X}): the heap would overlap the kernel or leave a hole"); sys.exit(1)
+bss_end = vma + size
+print(f"  kernel region 0x{ld:06X} - 0x{end:06X}; .bss spans 0x{vma:06X} - 0x{bss_end:06X} ({size} bytes)")
+if bss_end > end:
+    print(f"ERROR: the kernel (with .bss) ends {bss_end - end} bytes past MW_KERNEL_END. Raise MW_KERNEL_END and MW_MM_FIRST_ADDR (and the RAM the loader insists on: stage2.asm KERNEL_MIN_KB), or shrink the kernel."); sys.exit(1)
+print(f"  OK -- {end - bss_end} bytes of headroom in the kernel region")
 EOF
 
 echo "[5/5] Building final disk image..."
@@ -143,7 +147,7 @@ KERNEL_CHUNKS=$(grep -oP 'KERNEL_CHUNKS\s+equ\s+\K[0-9]+' boot/stage2.asm)
 SECTORS_PER_CHUNK=$(grep -oP 'KERNEL_SECTORS_PER_CHUNK\s+equ\s+\K[0-9]+' boot/stage2.asm)
 KERNEL_BUDGET_SECTORS=$((KERNEL_CHUNKS * SECTORS_PER_CHUNK))
 KERNEL_MAX_BYTES=$((KERNEL_BUDGET_SECTORS * 512))
-KERNEL_ACTUAL_BYTES=$(stat -c%s "$BUILD/kernel.bin")
+KERNEL_ACTUAL_BYTES=$(stat -c%s "$BUILD/kernel.packed")      # the PACKED kernel is what the disk region holds
 
 # Bootloader is now 2 stages: stage 1 is exactly 1 sector (512 bytes,
 # LBA 0), stage 2 occupies STAGE2_SECTORS sectors right after it
@@ -152,7 +156,7 @@ KERNEL_ACTUAL_BYTES=$(stat -c%s "$BUILD/kernel.bin")
 # bigger than that budget, it would get silently truncated on boot, so
 # fail the build loudly instead of shipping something broken.
 if [ "$KERNEL_ACTUAL_BYTES" -gt "$KERNEL_MAX_BYTES" ]; then
-    echo "ERROR: kernel.bin is $KERNEL_ACTUAL_BYTES bytes, exceeds the" \
+    echo "ERROR: the packed kernel is $KERNEL_ACTUAL_BYTES bytes, exceeds the" \
          "$KERNEL_MAX_BYTES-byte ($KERNEL_BUDGET_SECTORS-sector) budget the" \
          "bootloader reads (KERNEL_CHUNKS=$KERNEL_CHUNKS x" \
          "KERNEL_SECTORS_PER_CHUNK=$SECTORS_PER_CHUNK in boot/stage2.asm)." \
@@ -161,7 +165,7 @@ if [ "$KERNEL_ACTUAL_BYTES" -gt "$KERNEL_MAX_BYTES" ]; then
          "kernel needs to grow further."
     exit 1
 fi
-echo "  kernel: $KERNEL_ACTUAL_BYTES / $KERNEL_MAX_BYTES bytes" \
+echo "  kernel: $(stat -c%s $BUILD/kernel.bin) bytes unpacked, $KERNEL_ACTUAL_BYTES / $KERNEL_MAX_BYTES bytes packed" \
      "($KERNEL_BUDGET_SECTORS-sector budget)"
 
 # The layout, read out of kernel/fs.h so there is one copy of every number (see fs.h's layout map):
@@ -169,6 +173,8 @@ echo "  kernel: $KERNEL_ACTUAL_BYTES / $KERNEL_MAX_BYTES bytes" \
 ICON_BASE_LBA=$(grep -oP '#define\s+ICON_BASE_LBA\s+\K[0-9]+' kernel/fs.h)
 ICON_SLOT_SECTORS=$(grep -oP '#define\s+ICON_SLOT_SECTORS\s+\K[0-9]+' kernel/fs.h)
 ICON_MAX_SLOTS=$(grep -oP '#define\s+ICON_MAX_SLOTS\s+\K[0-9]+' kernel/fs.h)
+MW_FONT_LBA=$(grep -oP '#define\s+MW_FONT_LBA\s+\K[0-9]+' kernel/fs.h)
+MW_FONT_SECTORS=$(grep -oP '#define\s+MW_FONT_SECTORS\s+\K[0-9]+' kernel/fs.h)
 MW_ROOTFS_LBA=$(grep -oP '#define\s+MW_ROOTFS_LBA\s+\K[0-9]+' kernel/fs.h)
 MW_ROOTFS_STOCK_SECTORS=$(grep -oP '#define\s+MW_ROOTFS_STOCK_SECTORS\s+\K[0-9]+' kernel/fs.h)
 ICON_TOTAL_SECTORS=$((ICON_MAX_SLOTS * ICON_SLOT_SECTORS))
@@ -182,6 +188,15 @@ if [ "$ICON_BASE_LBA" -lt "$EXPECTED_ICON_BASE_LBA" ]; then
     exit 1
 fi
 echo "  icon catalog: LBA $ICON_BASE_LBA-$((ICON_BASE_LBA + ICON_TOTAL_SECTORS - 1)) ($ICON_MAX_SLOTS slots x $ICON_SLOT_SECTORS sectors)"
+if [ "$MW_FONT_LBA" -ne $((ICON_BASE_LBA + ICON_TOTAL_SECTORS)) ] || [ "$MW_ROOTFS_LBA" -ne $((MW_FONT_LBA + MW_FONT_SECTORS)) ]; then
+    echo "ERROR: kernel/fs.h's layout is not back to back: icon catalog ends at LBA $((ICON_BASE_LBA + ICON_TOTAL_SECTORS - 1)), the font pack must start at $((ICON_BASE_LBA + ICON_TOTAL_SECTORS)) (MW_FONT_LBA=$MW_FONT_LBA) and end where the root volume starts (MW_FONT_LBA + MW_FONT_SECTORS = $((MW_FONT_LBA + MW_FONT_SECTORS)), MW_ROOTFS_LBA=$MW_ROOTFS_LBA)."
+    exit 1
+fi
+ST_INSTALL_SECTORS=$(grep -oP '#define\s+ST_INSTALL_SECTORS\s+\K[0-9]+' kernel/storage.h)
+if [ "$ST_INSTALL_SECTORS" -ne $((MW_ROOTFS_LBA + MW_ROOTFS_STOCK_SECTORS)) ]; then
+    echo "ERROR: kernel/storage.h's ST_INSTALL_SECTORS ($ST_INSTALL_SECTORS) is not MW_ROOTFS_LBA + MW_ROOTFS_STOCK_SECTORS ($((MW_ROOTFS_LBA + MW_ROOTFS_STOCK_SECTORS)))."
+    exit 1
+fi
 if [ "$MW_ROOTFS_LBA" -lt $((ICON_BASE_LBA + ICON_TOTAL_SECTORS)) ]; then
     echo "ERROR: MW_ROOTFS_LBA ($MW_ROOTFS_LBA) is inside the icon catalog (ends at LBA $((ICON_BASE_LBA + ICON_TOTAL_SECTORS - 1)))."
     exit 1
@@ -192,7 +207,7 @@ echo "  minimum sectors needed: $MIN_IMAGE_SECTORS ($(( MIN_IMAGE_SECTORS * 512 
 
 cp $BUILD/boot.bin $BUILD/os-image.img
 cat $BUILD/stage2.bin >> $BUILD/os-image.img
-cat $BUILD/kernel.bin >> $BUILD/os-image.img
+cat $BUILD/kernel.packed >> $BUILD/os-image.img
 
 # Final image size: a round 1024KB / 1MB (2048 sectors), not whatever
 # number happened to be left over after the last feature was added.
@@ -212,7 +227,7 @@ cat $BUILD/kernel.bin >> $BUILD/os-image.img
 # the matching numbers. The check below still fails loudly if the real
 # minimum ever grows past whichever round number is targeted, instead of
 # silently truncating something.
-TARGET_TOTAL_BYTES=$((1024 * 1024))
+TARGET_TOTAL_BYTES=$((MIN_IMAGE_SECTORS * 512))        # (1.1-alpha-14: the image is as big as its layout: 2880 sectors = 1440 KB)
 TARGET_TOTAL_SECTORS=$((TARGET_TOTAL_BYTES / 512))
 if [ "$MIN_IMAGE_SECTORS" -ne "$TARGET_TOTAL_SECTORS" ]; then
     echo "ERROR: the kernel + file-slot layout now needs" \
@@ -242,6 +257,17 @@ EOF
 # The stock image's root filesystem: a fresh MWFS over the tail of the image (tools/mwfs.py is the offline twin of
 # kernel/mwfs.h). Programs are installed into it afterwards by tools/install_mwp.py.
 python3 tools/mwfs.py format "$BUILD/os-image.img" --lba "$MW_ROOTFS_LBA" --sectors "$MW_ROOTFS_STOCK_SECTORS" --label MINIWIN
+# The licence the first-run setup shows (apps/oobe.h): GPL 3.0 in English and the Korean translation. The installer copies both from here into the
+# new root volume it formats. And /etc/SYSTEM.CFG: THIS image counts as set up (no first-run setup when it is booted as it is, e.g. in a VM or by the
+# test scripts); a system the installer makes starts without it and runs the setup on its first boot.
+python3 tools/mwfs.py put "$BUILD/os-image.img" LICENSE --lba "$MW_ROOTFS_LBA" --sectors "$MW_ROOTFS_STOCK_SECTORS" --path /etc/LICENSE.TXT
+python3 tools/mwfs.py put "$BUILD/os-image.img" LICENSE.ko.txt --lba "$MW_ROOTFS_LBA" --sectors "$MW_ROOTFS_STOCK_SECTORS" --path /etc/LICENSE_KO.TXT
+printf 'oobe=1\nuser=User\n' > "$BUILD/SYSTEM.CFG"
+python3 tools/mwfs.py put "$BUILD/os-image.img" "$BUILD/SYSTEM.CFG" --lba "$MW_ROOTFS_LBA" --sectors "$MW_ROOTFS_STOCK_SECTORS" --path /etc/SYSTEM.CFG
+
+# The font pack: the MINIMAL one (Galmuri11 only) -- without it the Hangul table is missing, the kernel no longer carries it.
+# tools/install_all.sh puts the full pack into the image it hands out (the floppy copy keeps this one).
+python3 tools/install_fontpack.py "$BUILD/os-image.img" third_party/galmuri-font/fontpack-min.bin
 
 echo "Build complete: $BUILD/os-image.img"
 ls -la $BUILD/os-image.img

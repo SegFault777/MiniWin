@@ -9,7 +9,7 @@
  * no interrupt descriptor table at all, so ANY fault -- a bad pointer, an instruction a virtual CPU does not implement --
  * triple-faulted, and a virtual machine just reset or showed a black screen. Now vectors 0-31 land in cpu_fault() and the person
  * sees "MW-K10 CPU_EXCEPTION_..." with the instruction address, which is what makes a crash in someone else's VMware or
- * VirtualBox reportable. Error names and codes: docs/dev/BOOT-PROCESS.md ("Error codes").
+ * VirtualBox reportable. Error names and codes: docs/en/dev/BOOT-PROCESS.md ("Error codes").
  *
  * Everything is also sent to the serial port, which still works when the screen does not. The screen is 640x480 at 11 pixels per
  * character: at most 58 characters per line, so every line below is kept shorter than that. */
@@ -33,8 +33,8 @@ static void fatal_screen(const char *const *lines, int count) {
     for (int i = 0; i < count; i++) { serial_puts(i ? "        " : "[FATAL] "); serial_puts(lines[i]); serial_putc('\n'); }
     vga_init_display();                                           /* safe to repeat; picks the framebuffer the boot loader set up */
     if (vga_lfb_ptr) {
-        u32 bg = ((u32)0x00 << vga_red_shift) | ((u32)0x00 << vga_green_shift) | ((u32)0xAA << vga_blue_shift);   /* classic blue screen */
-        u32 fg = ((u32)0xFF << vga_red_shift) | ((u32)0xFF << vga_green_shift) | ((u32)0xFF << vga_blue_shift);
+        u32 bg = 0x0000AAu;        /* classic blue screen (0x00RRGGBB: vga_putpixel() converts to the mode's depth) */
+        u32 fg = 0xFFFFFFu;
         for (int y = 0; y < VGA_HEIGHT; y++) for (int x = 0; x < VGA_WIDTH; x++) vga_putpixel(x, y, bg);
         int y = 20;
         for (int i = 0; i < count && i < FATAL_MAX_LINES; i++, y += FONT_CELL + 4) {
@@ -43,7 +43,7 @@ static void fatal_screen(const char *const *lines, int count) {
                 char ch = *c;
                 if (ch < FONT_LATIN_FIRST_CP || ch >= FONT_LATIN_FIRST_CP + FONT_LATIN_COUNT) continue;
                 const u16 *g = font_latin[(int)(unsigned char)ch - FONT_LATIN_FIRST_CP];
-                for (int row = 0; row < FONT_CELL; row++)
+                for (int row = 0; row < FONT_LATIN_ROWS; row++)                      /* (the cell and the descender rows under it) */
                     for (int col = 0; col < FONT_CELL; col++)
                         if (g[row] & (0x8000 >> col)) vga_putpixel(x + col, y + row, fg);
             }
@@ -91,7 +91,7 @@ __attribute__((noreturn, used)) void cpu_fault(const u32 *f) {   /* not static: 
     if (vec == 8) fatal_cat(l[8], 64, "Double fault: a stack overflow is the usual cause");
     fatal_cat(l[10], 64, "The kernel hit an unexpected CPU exception. Restart");
     fatal_cat(l[11], 64, "the machine. If it happens again, report the error");
-    fatal_cat(l[12], 64, "name and EIP above (docs/dev/BOOT-PROCESS.md).");
+    fatal_cat(l[12], 64, "name and EIP above (docs/en/dev/BOOT-PROCESS.md).");
     fatal_screen(p, 13);
     for (;;) { }
 }
@@ -99,7 +99,7 @@ __attribute__((noreturn, used)) void cpu_fault(const u32 *f) {   /* not static: 
 /* ---- the interrupt descriptor table: 32 exception gates ---- */
 extern u32 isr_stub_table[32];
 typedef struct { u32 lo, hi; } idt_gate_t;
-static idt_gate_t idt_gates[32];
+static idt_gate_t idt_gates[0x81];       /* vectors 0-31: CPU exceptions; 0x80: the system call gate of ring-3 programs (ring3.h); the rest are not present */
 
 static void idt_init(void) {
     u32 cs;

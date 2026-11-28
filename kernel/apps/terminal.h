@@ -95,7 +95,9 @@ static int term_sb_ensure(void) {
 
 static char term_input_buf[TERM_INPUT_MAXLEN + 1];
 static u32  term_input_len = 0;
+static void term_input_sync(void) { term_input_len = tf_len(term_input_buf); }   /* tf_key() calls this after every change */
 static int  term_input_focused = 0;
+static tf_t term_input_tf;                      /* the command line's caret and selection (ui/textfield.h) */
 
 /* Appends one line to the scrollback ring buffer, truncating at
  * TERM_COLS if it's too long to fit a row rather than wrapping it --
@@ -189,10 +191,10 @@ static int term_cmd_is(const char *typed, const char *names) {
  *     shown as *), stores it, and the session is root.
  *   - Closing the window ends the session. The next time MiniShell is opened it starts as a USER, and the command `root` asks for the
  *     password and makes it root; `user` goes back.
- * The password is kept in /sys/ROOT.PWD as 16 bytes of salt and a SHA-256 hash of salt + password, stretched over 1000 rounds, both in
+ * The password is kept in /etc/ROOT.PWD as 16 bytes of salt and a SHA-256 hash of salt + password, stretched over 1000 rounds, both in
  * hex (96 characters): the password itself is never written anywhere. Nothing here stops someone who can write the disk image from
  * deleting that file -- no password scheme can, without encrypting the volume. ============================================================ */
-#define TERM_PW_FILE "/sys/ROOT.PWD"
+#define TERM_PW_FILE "/etc/ROOT.PWD"
 enum { TP_NONE, TP_NEW, TP_CONFIRM, TP_LOGIN };           /* what the input line is asking for */
 static int  term_pw_mode = TP_NONE;                       /* TP_NONE: an ordinary command line */
 static char term_pw_first[TERM_INPUT_MAXLEN + 1];         /* the first entry, while the confirmation is being typed */
@@ -237,7 +239,10 @@ static int term_pw_store(const char *pw) {
     tls_rng_mix_hw(); tls_rng_bytes(salt, 16);
     term_pw_hash(salt, pw, h);
     term_pw_hex(file, salt, 16); term_pw_hex(file + 32, h, 32);
-    return vfs_write(TERM_PW_FILE, (const u8 *)file, 96, 0) == MWFS_OK;
+    int was = vfs_priv; vfs_priv = 1;                      /* /etc is a system directory; choosing the first root password is how one gets in */
+    int ok = vfs_write(TERM_PW_FILE, (const u8 *)file, 96, 0) == MWFS_OK;
+    vfs_priv = was;
+    return ok;
 }
 
 static void term_session_end(void) {                      /* the window was closed */
@@ -280,6 +285,7 @@ static void term_cmd_help(void) {
     term_print("?          - show this list");
     term_print("root       - become the root account");
     term_print("user       - go back to the user account");
+    term_print("whoami     - who you are: your name, or root");
     term_print("ls [dir]   - list a directory  (dir)");
     term_print("cd <dir>   - change directory (cd = /)");
     term_print("pwd        - show the current directory");
@@ -347,9 +353,9 @@ static void term_cmd_read(const char *arg) {
     u32 len;
     if (!fs_check_slot(slot, &len)) { term_print("  that slot is empty"); return; }
 
-    static u8 buf[FS_MAX_FILE_BYTES];
+    u8 *buf = (u8 *)MW_BSSX_TERMBUF;                 /* (evicted from .bss: memmap.h) */
     u32 got = 0;
-    if (!fs_read_slot(slot, (char *)buf, sizeof(buf), &got)) { term_print("  read error: the file is damaged"); return; }
+    if (!fs_read_slot(slot, (char *)buf, FS_MAX_FILE_BYTES, &got)) { term_print("  read error: the file is damaged"); return; }
     char line[TERM_COLS + 1]; u32 l = 0;
     for (u32 i = 0; i < got; i++) {
         if (buf[i] == '\n' || l >= (u32)term_wrap_cols()) {
@@ -423,6 +429,13 @@ static void term_cmd_run(const char *a1, const char *a2, const char *a3, const c
         if (al) kstrcpy_append(args, &al, sizeof args, ' ');
         append_str(args, &al, sizeof args, rest[i]);
     }
+    if (full && pg_enabled) {            /* with memory protection `run -f` is a ring-3 program too, it just has the whole screen */
+        const char *note = 0;
+        if (!pw_run_fullscreen(slot, prog_name_of(slot), args, &note)) { term_print(mwp_load_error ? mwp_load_error : "  failed to load or run"); return; }
+        render_frame(-1, -1, 0);
+        if (note) { char m[TERM_COLS + 1]; u32 l = 0; append_str(m, &l, sizeof(m), "  "); append_str(m, &l, sizeof(m), note); term_print(m); }
+        return;
+    }
     if (full) {
         if (pw_running()) { term_print("  close the program in the window first"); return; }
         if (!mwp_run(slot)) { term_print(mwp_load_error ? mwp_load_error : "  failed to load or run"); return; }
@@ -441,7 +454,7 @@ static void term_cmd_run(const char *a1, const char *a2, const char *a3, const c
 static void term_cmd_tick(void) {
     rtc_time_t now;
     rtc_read(&now);
-    rtc_time_t local = rtc_apply_offset(now, tz_offset_hours);
+    rtc_time_t local = tz_local(now);
     char date_str[40];
     format_full_date(&local, date_str, sizeof(date_str));
     char line[TERM_COLS + 1]; u32 l = 0;
@@ -866,7 +879,11 @@ static void term_install_poll(void) {
  * itself into the scrollback first (so the transcript reads like a
  * real session -- prompt, command, output -- rather than just output
  * with no record of what triggered it), then clears the input line. */
-static void term_run_input(void) {
+static void term_run_input_inner(void);
+/* The commands of a root session may change the system directories (vfs_priv), those of a user session may not; programs started from here run
+ * later, as users. */
+static void term_run_input(void) { vfs_priv = term_is_root; term_run_input_inner(); vfs_priv = 0; }
+static void term_run_input_inner(void) {
     char echoed[TERM_COLS + 1]; u32 el = 0;
     if (term_pw_mode != TP_NONE) { term_pw_submit(); return; }          /* a password is being typed: not a command, and never echoed */
     char prompt[40];
@@ -940,6 +957,8 @@ static void term_run_input(void) {
     } else if (term_streq(tokens[0], "root")) {
         if (term_is_root) term_print("  you are root already");
         else { term_pw_mode = term_pw_is_set() ? TP_LOGIN : TP_NEW; if (term_pw_mode == TP_NEW) term_print("  there is no root password yet: choose one"); }
+    } else if (term_streq(tokens[0], "whoami")) {
+        { char w[64]; u32 m = 0; w[0] = 0; append_str(w, &m, sizeof w, "  "); append_str(w, &m, sizeof w, term_is_root ? "root" : sys_user); term_print(w); }
     } else if (term_streq(tokens[0], "user")) {
         if (!term_is_root) term_print("  you are a user already");
         else { term_is_root = 0; term_print("  you are a user now"); }
@@ -993,6 +1012,50 @@ static int term_titlebar_drag_hit(int px, int py) {
 static inline int term_input_y(void) { return term_win.y + term_win.h - TERM_INPUT_H - 3; }
 static inline int term_input_x(void) { return term_win.x + 3; }
 static inline int term_input_w(void) { return term_win.w - 6; }
+/* One scrollback row, kerned (1.1-alpha-14). The row is still a grid of columns (that is what the wrapping, the horizontal scroll and every
+ * table the shell prints work in), so only the letters INSIDE a phrase are tucked together: a phrase starts on its own column and runs to the
+ * next gap of two or more spaces (or the end), so indentation and column-aligned output (help, ls, hexdump) keep lining up while ordinary
+ * sentences read proportionally. A kerned phrase is never wider than the cells it occupied, so it cannot run into the next column.
+ * Hangul (typed through the IME, echoed back) is drawn too: three bytes, one column. `s` is modified temporarily (and put back). Kerning off:
+ * every letter is a full cell, as before. */
+static void term_draw_row(int x, int y, char *s, u32 color) {
+    u32 i = 0; int dcol = 0;                                  /* i = byte, dcol = display column (a Hangul syllable is 3 bytes but ONE column) */
+    while (s[i]) {
+        if (s[i] == ' ') { i++; dcol++; continue; }
+        u32 st = i; int sc = dcol;
+        while (s[i] && !(s[i] == ' ' && (s[i + 1] == ' ' || !s[i + 1]))) {
+            i += (ko_utf8_char_len((unsigned char)s[i]) == 3 && s[i + 1] && s[i + 2]) ? 3 : 1;
+            dcol++;
+        }
+        char sv = s[i]; s[i] = 0;
+        font_draw_k(x + sc * FONT_CELL, y, s + st, color);     /* UTF-8 aware, kerned (or on the plain grid with Kerning off) */
+        s[i] = sv;
+    }
+}
+/* The window's whole text (oldest line first, one per line) onto the Clipboard; if it is longer than CLIP_MAX the newest lines that fit. 0 = nothing to copy. */
+static int term_copy_all(void) {
+    static char buf[CLIP_MAX + 1];
+    if (!term_sb || term_scroll_count <= 0) return 0;
+    int n = term_scroll_count, start = (term_scroll_head - n + TERM_SCROLLBACK_ROWS) % TERM_SCROLLBACK_ROWS, first = n;
+    u32 total = 0;
+    while (first > 0) {                                                   /* from the newest line backwards while they fit */
+        const char *r = term_sb[(start + first - 1) % TERM_SCROLLBACK_ROWS]; u32 l = 0; while (r[l]) l++;
+        if (total + l + 1 > CLIP_MAX) break;
+        total += l + 1; first--;
+    }
+    u32 len = 0;
+    for (int k = first; k < n; k++) {
+        const char *r = term_sb[(start + k) % TERM_SCROLLBACK_ROWS];
+        for (u32 i = 0; r[i]; i++) buf[len++] = r[i];
+        buf[len++] = '\n';
+    }
+    if (len) len--;                                                       /* no newline after the last line */
+    return len ? clip_set(buf, len) : 0;
+}
+/* Empties the window (the command line stays). */
+static void term_clear_output(void) { term_scroll_count = 0; term_scroll_head = 0; term_scroll_off = 0; term_hscroll = 0; }
+
+static inline int term_input_flags(void) { return term_pw_mode != TP_NONE ? TF_PASS : TF_ASCII; }   /* a password prompt shows stars and cannot be copied */
 static int term_input_hit(int px, int py) {
     return in_rect(px, py, term_input_x(), term_input_y(), term_input_w(), TERM_INPUT_H);
 }
@@ -1006,8 +1069,9 @@ static int term_wrap_cols(void) { int c = term_vis_cols(); return c < TERM_COLS_
  * bottom of the black area (the text then has one row less -- the rows are derived from the height AFTER this). */
 static inline int term_hbar_shown(void) { return term_max_len() > term_vis_cols(); }
 static inline int term_output_h(void) { return term_input_y() - term_output_y() - 3 - (term_hbar_shown() ? SB_W : 0); }
+static inline int term_output_hit(int px, int py) { return in_rect(px, py, term_win.x + 4, term_output_y(), term_win.w - 8, term_output_h()); }
 static inline int term_hbar_y(void) { return term_output_y() + term_output_h(); }
-static int term_visible_rows(void) { int n = (term_output_h() - 2) / (FONT_CELL + 1); return n < 1 ? 1 : n; }
+static int term_visible_rows(void) { int n = (term_output_h() - 2) / FONT_LINE_H; return n < 1 ? 1 : n; }
 
 
 /* ---------------------------------------------------------------- MiniShell's menu bar: the screen, the view, the tools, help */
@@ -1024,6 +1088,7 @@ static void term_menu_run(const char *cmd) {          /* an item that is just a 
     while (cmd[i] && i < TERM_INPUT_MAXLEN) { term_input_buf[i] = cmd[i]; i++; }
     term_input_buf[i] = 0;
     term_input_len = i;
+    tf_to_end(&term_input_tf, term_input_buf);
     term_run_input();
 }
 static void term_menu_action(int menu, int item) {
@@ -1083,9 +1148,12 @@ static void draw_terminal_window(void) {
         int len = 0; while (row[len]) len++;
         if (len <= term_hscroll) continue;                       /* this line ends before the visible columns begin */
         char shown[TERM_COLS + 1]; int k = 0;
-        for (int c = term_hscroll; c < len && k < cols; c++) shown[k++] = row[c];
+        int c0 = term_hscroll; while (c0 < len && ((unsigned char)row[c0] & 0xC0) == 0x80) c0++;      /* never start inside a Hangul syllable */
+        for (int c = c0; c < len && k < cols; c++) shown[k++] = row[c];
+        while (k > 0 && ((unsigned char)shown[k - 1] & 0xC0) == 0x80) k--;                              /* ... or end inside one */
+        if (k > 0 && ((unsigned char)shown[k - 1] & 0xC0) == 0xC0) k--;
         shown[k] = 0;
-        font_draw_string(wx + 4, oy + 2 + i * (FONT_CELL + 1), shown, TH_CONSOLE_TEXT);
+        term_draw_row(wx + 4, oy + 2 + i * FONT_LINE_H, shown, TH_CONSOLE_TEXT);     /* kerned phrases on the column grid */
     }
 
     /* Input row: sunken field, "> " prompt drawn as part of the same
@@ -1097,17 +1165,9 @@ static void draw_terminal_window(void) {
 
     char prompt[40];
     term_prompt_str(prompt, sizeof prompt);
-    int plen = 0; while (prompt[plen]) plen++;
-    char prompt_line[TERM_INPUT_MAXLEN + 44]; u32 pl = 0;
-    append_str(prompt_line, &pl, sizeof(prompt_line), prompt);
-    if (term_pw_mode != TP_NONE) { for (u32 i = 0; i < term_input_len; i++) kstrcpy_append(prompt_line, &pl, sizeof(prompt_line), '*'); }   /* a password is shown as stars */
-    else append_str(prompt_line, &pl, sizeof(prompt_line), term_input_buf);
-    int fit = (iw - 8) / FONT_CELL; if (fit < 1) fit = 1;        /* characters that fit the field (3px margin + the 2px caret) */
-    int skip = (int)pl > fit ? (int)pl - fit : 0;
-    font_draw_string(ix + 3, iy + 3, prompt_line + skip, TH_CONSOLE_TEXT);
-    if (term_input_focused) {
-        bb_fillrect(ix + 3 + (plen + (int)term_input_len - skip) * FONT_CELL, iy + 3, 2, FONT_CELL, TH_CONSOLE_TEXT);
-    }
+    /* the prompt, then the line: kerned, with a caret you can move and a selection (a password is shown as stars); when it is wider than the
+     * field it scrolls so the caret stays in view -- ui/textfield.h */
+    tf_draw(&term_input_tf, term_input_buf, term_input_flags(), ix + 3, iy + 3, iw - 6, prompt, term_input_focused, TH_CONSOLE_TEXT);
     mb_draw_drop(WIN_ID_TERMINAL, wx, wy, term_menus, TERM_MENU_N);
 }
 

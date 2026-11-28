@@ -86,6 +86,9 @@ static int web_resolve_ref(const char *ref, int *https, char *host, u32 host_sz,
     }
     for (u32 i = 0; tmp_path[i]; i++) if (tmp_path[i] == '#') { tmp_path[i] = 0; break; }   /* a fragment never goes on the wire */
     if (tmp_path[0] == 0) kstrcpy(tmp_path, "/", sizeof(tmp_path));
+    {   u32 tl = 0; while (tmp_path[tl]) tl++;
+        if (tl + 1 >= sizeof(tmp_path) || tl + 1 >= path_sz) return 0;       /* it filled the buffer: it may have been cut, and a cut-off address is another address -- refuse, never send it */
+    }
     kstrcpy(path, tmp_path, path_sz);
 
     if (!have_port) {

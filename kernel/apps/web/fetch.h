@@ -26,12 +26,51 @@ static void web_begin_transport(void) {
     }
 }
 
+/* ---- the history behind the Back and Forward buttons: the last WEB_HIST_N loads (a new load forgets the pages ahead of the current one) ---- */
+#define WEB_HIST_N 8
+typedef struct { u8 https; u16 port; char host[WEB_URLBAR_MAXLEN + 1]; char path[WEB_PATH_MAX]; } web_hist_t;
+static web_hist_t web_hist[WEB_HIST_N];
+static int web_hist_replace = 0;                                        /* the next load is a redirect: it REPLACES the current entry (Back must not land on an address that only redirects again) */
+static int web_hist_n = 0, web_hist_pos = -1, web_hist_skip = 0;        /* skip: the next load is Back/Forward itself, not a new page */
+static int web_stopped = 0;                                             /* the Stop button was pressed for the load in progress */
+static int web_streq(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
+static void web_hist_push(int https, const char *host, u16 port, const char *path) {
+    if (web_hist_skip) { web_hist_skip = 0; return; }
+    if (web_hist_replace) {
+        web_hist_replace = 0;
+        if (web_hist_pos >= 0) {
+            web_hist_t *r = &web_hist[web_hist_pos];
+            r->https = (u8)https; r->port = port;
+            kstrcpy(r->host, host, sizeof(r->host)); kstrcpy(r->path, path, sizeof(r->path));
+            return;
+        }
+    }
+    if (web_hist_pos >= 0 && web_hist[web_hist_pos].https == (u8)https && web_hist[web_hist_pos].port == port &&
+        web_streq(web_hist[web_hist_pos].host, host) && web_streq(web_hist[web_hist_pos].path, path)) return;   /* the same page again (Refresh) */
+    if (web_hist_pos + 1 < web_hist_n) web_hist_n = web_hist_pos + 1;
+    if (web_hist_n == WEB_HIST_N) {
+        for (int i = 1; i < WEB_HIST_N; i++) {
+            web_hist[i - 1].https = web_hist[i].https; web_hist[i - 1].port = web_hist[i].port;
+            kstrcpy(web_hist[i - 1].host, web_hist[i].host, sizeof(web_hist[i - 1].host));
+            kstrcpy(web_hist[i - 1].path, web_hist[i].path, sizeof(web_hist[i - 1].path));
+        }
+        web_hist_n--;
+    }
+    web_hist_t *e = &web_hist[web_hist_n];
+    e->https = (u8)https; e->port = port;
+    kstrcpy(e->host, host, sizeof(e->host)); kstrcpy(e->path, path, sizeof(e->path));
+    web_hist_pos = web_hist_n++;
+}
+
 /* The ONE place a page load starts -- from the URL bar, a bookmark, a clicked link, or a redirect. */
 static void web_start_fetch(int https, const char *host, u16 port, const char *path) {
+    web_hist_push(https, host, port ? port : (u16)(https ? 443 : 80), path);
+    web_stopped = 0;
     web_dns_failed = 0;
     web_resolving = 0;
     web_waiting_net = 0;
     web_page_ready = 0;
+    js_dom_active = 0;                                  /* the old page's timers must not poke the placeholder that replaces it */
     http_client.state = HTTP_IDLE;
     https_client.state = HTTPS_IDLE;
     web_use_https = https;
@@ -70,6 +109,7 @@ static void web_navigate_ref(const char *ref) {
         }
         append_str(web_urlbar_buf, &n, sizeof(web_urlbar_buf), path);
         web_urlbar_len = n;
+        tf_to_end(&web_urlbar_tf, web_urlbar_buf);
     }
     web_current_site = WEB_SOURCE_URLBAR;
     web_redirects_left = 5;
@@ -88,6 +128,7 @@ static void web_go_url(void) {
         int want_https = 1;
         if (rest[0]=='h'&&rest[1]=='t'&&rest[2]=='t'&&rest[3]=='p'&&rest[4]=='s'&&rest[5]==':'&&rest[6]=='/'&&rest[7]=='/') rest += 8;
         else if (rest[0]=='h'&&rest[1]=='t'&&rest[2]=='t'&&rest[3]=='p'&&rest[4]==':'&&rest[5]=='/'&&rest[6]=='/') { rest += 7; want_https = 0; }
+        else if (rest[0]=='h'&&rest[1]=='3'&&rest[2]==':'&&rest[3]=='/'&&rest[4]=='/') { rest += 5; h3_force_next = 1; }   /* h3://host/path: HTTP/3 only, no fallback */
 
         char host[WEB_URLBAR_MAXLEN + 1], path[WEB_PATH_MAX];
         u16 port = 0;
@@ -100,6 +141,7 @@ static void web_go_url(void) {
         if (tail[0] == 0 || tail[0] == '#') kstrcpy(path, "/", sizeof(path));
         else if (tail[0] == '?') { kstrcpy(path, "/", sizeof(path)); u32 pl = 1; append_str(path, &pl, sizeof(path), tail); }
         else kstrcpy(path, tail, sizeof(path));
+        web_pct_high(path, sizeof(path));                      /* Hangul in the address goes out percent-encoded */
         web_start_fetch(want_https, host, port, path);
     } else {
         char encoded[WEB_PATH_MAX];
@@ -124,6 +166,58 @@ static int web_ct_has(const char *ct, const char *word) {
         if (k == wl) return 1;
     }
     return 0;
+}
+
+
+/* ---- what the toolbar buttons do ---- */
+static int web_busy(void) {              /* a load is in progress (the Stop button is only live then) */
+    if (web_waiting_net || web_resolving) return 1;
+    if (web_page_ready || web_dns_failed || web_current_site == -1) return 0;
+    if (web_use_https) return https_client.state != HTTPS_IDLE && https_client.state != HTTPS_FAILED;
+    return http_client.state != HTTP_IDLE && http_client.state != HTTP_FAILED;
+}
+static void web_stop(void) {
+    if (!web_busy()) return;
+    web_waiting_net = 0; web_resolving = 0;
+    http_client.state = HTTP_IDLE; https_client.state = HTTPS_IDLE;
+    web_stopped = 1;
+}
+static void web_set_urlbar_text(const char *s) {
+    u32 n = 0; web_urlbar_buf[0] = 0;
+    append_str(web_urlbar_buf, &n, sizeof(web_urlbar_buf), s);
+    web_urlbar_sync(); tf_to_end(&web_urlbar_tf, web_urlbar_buf);
+}
+static int web_can_back(void) { return web_hist_pos > 0; }
+static int web_can_forward(void) { return web_hist_pos + 1 < web_hist_n; }
+static void web_hist_go(int d) {
+    int np = web_hist_pos + d;
+    if (np < 0 || np >= web_hist_n) return;
+    web_hist_pos = np;
+    web_hist_t *e = &web_hist[np];
+    char url[WEB_URLBAR_MAXLEN + 1]; u32 n = 0; url[0] = 0;
+    append_str(url, &n, sizeof(url), e->https ? "https://" : "http://");
+    append_str(url, &n, sizeof(url), e->host);
+    if (e->path[0] && !(e->path[0] == '/' && e->path[1] == 0)) append_str(url, &n, sizeof(url), e->path);
+    web_set_urlbar_text(url);
+    web_current_site = WEB_SOURCE_URLBAR; web_redirects_left = 5;
+    web_hist_skip = 1;
+    web_start_fetch(e->https, e->host, e->port, e->path);
+}
+#define WEB_HOME_URL "https://lite.duckduckgo.com/lite/"
+static void web_home(void) { web_set_urlbar_text(WEB_HOME_URL); web_go_url(); }
+
+/* A site of the Links list: loads it and shows its address in the Address row. */
+static void web_go_link(int site) {
+    web_go(site);
+    char u[WEB_URLBAR_MAXLEN + 1]; u32 n = 0; u[0] = 0;
+    append_str(u, &n, sizeof(u), site == WEB_SITE_PYPI ? "https://" : "http://");
+    append_str(u, &n, sizeof(u), web_last_host);
+    web_set_urlbar_text(u);
+}
+
+/* MiniWeb was just opened: with nothing loaded yet it starts on the home page (DuckDuckGo lite) instead of an empty window. */
+static void web_opened(void) {
+    if (web_current_site == -1 && web_last_host[0] == 0 && web_urlbar_buf[0] == 0) web_home();
 }
 
 #endif

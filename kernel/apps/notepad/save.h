@@ -101,7 +101,7 @@ static int open_document_slot(int slot) {
     }
     active_np = &notepads[free_slot];
     active_np->text_buf[loaded] = 0;
-    active_np->text_len = loaded;
+    active_np->text_len = loaded; active_np->caret = active_np->anchor = loaded;
     active_np->bound_slot = slot;
     active_np->win.open = 1;
     active_np->win.minimized = 0;
@@ -125,6 +125,7 @@ static void saveas_begin(void) {
     while (suggest[n] && n < FS_NAME_MAXLEN) { active_np->saveas_name[n] = suggest[n]; n++; }
     active_np->saveas_name[n] = 0;
     active_np->saveas_len = n;
+    tf_select_all(&active_np->saveas_tf, active_np->saveas_name); active_np->saveas_tf.scroll = 0;     /* the whole name is selected: typing replaces it */
     active_np->confirm_mode = CONFIRM_SAVEAS;
 }
 
@@ -219,7 +220,17 @@ static inline int edit_h(void) { return active_np->win.h - TITLEBAR_H - FONT_CEL
  * Text wraps at the edge of the area minus the scroll bar. Returns how many rows the text occupies (the row the cursor is in
  * counts, so an empty note has 1); *end_rel gets the cursor's x offset inside its row, in pixels. */
 static inline int np_wrap_limit(int area_w) { return area_w - SB_W - FONT_CELL - 4; }
-static inline int np_visible_rows(int area_h) { int r = (area_h - 2) / (FONT_CELL + 1); return r < 1 ? 1 : r; }
+static inline int np_visible_rows(int area_h) { int r = (area_h - 2) / FONT_LINE_H; return r < 1 ? 1 : r; }
+/* How far the pen moves after the character at byte i (kerned, 1.1-alpha-14): a Hangul syllable is one full cell; a Latin letter advances
+ * font_adv() plus the kern against the next Latin letter on the same row (a '\n' or a Hangul syllable next to it never kerns). With
+ * Settings > Text > Kerning off it is one FONT_CELL, exactly as before. np_rows_ex(), np_pos_of(), np_idx_at() and the drawing code in
+ * draw.h all walk the text with THIS, so the wrapping, the caret, a click and the painted letters cannot disagree. */
+static inline int np_adv(const char *b, u32 len, u32 i, int three) {
+    if (three || !font_kerning) return FONT_CELL;
+    char c = b[i];
+    int k = (i + 1 < len && b[i + 1] != '\n' && ko_utf8_char_len((unsigned char)b[i + 1]) == 1) ? font_kern(c, b[i + 1]) : 0;
+    return font_adv(c) + k;
+}
 static int np_rows_ex(const notepad_t *np, int area_w, int *end_rel) {
     int limit = np_wrap_limit(area_w), rel = 0, row = 0;
     for (u32 i = 0; i < np->text_len; ) {
@@ -231,7 +242,7 @@ static int np_rows_ex(const notepad_t *np, int area_w, int *end_rel) {
         }
         char c = np->text_buf[i];
         if (c == '\n' || rel > limit) { rel = 0; row++; if (c == '\n') { i++; continue; } }
-        rel += FONT_CELL; i++;
+        rel += np_adv(np->text_buf, np->text_len, i, 0); i++;
     }
     if (end_rel) *end_rel = rel;
     return row + 1;

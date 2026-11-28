@@ -10,6 +10,11 @@
 typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32; typedef int i32;
 #define IO_H            /* stop the engine headers from pulling in the kernel's port-I/O header */
 
+/* Settings > Text > Kerning (the kernel's font.h owns it); a host test flips it to compare the two layouts. */
+static int font_kerning = 1;
+
+#define IMG_ALLOC(n) malloc(n)
+#define IMG_FREE(p)  free(p)
 #define RD_NODE_MAX   16384
 #define RD_ATTR_MAX   24576
 #define RD_POOL_SIZE  0x40000

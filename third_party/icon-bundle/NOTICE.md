@@ -23,8 +23,3 @@ As of this bundle's addition, the actual desktop/window-chrome icon
 glyphs (a few bb_rect()/bb_putpixel() calls per icon) -- swapping that
 rendering over to blit these bitmaps instead is separate, later work
 (see the Windows-9x-style UI pass this bundle was supplied for).
-
-## Additions by the MiniWin project (1.1-alpha-13)
-
-`Sound`, `Date_Time`, `Book`, `Font` and `Info` (32x32 and 16x16) were drawn for MiniWin by its owner and added to this bundle; they are
-used by the Control Panel (Sounds, Date/Time, Font). `Book` and `Info` are in the bundle but not used by the kernel yet.
